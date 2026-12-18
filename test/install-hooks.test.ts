@@ -1,9 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { installHooksCmd } from "../src/commands/install-hooks";
 import { withFakeGit } from "./fake-git";
 import { installHooksCommand, installStopHooks } from "../src/commands/stop-hooks";
@@ -823,6 +823,176 @@ test("without the CLI, the runner never blocks a clean worktree and blocks a dir
   // A message that merely quotes the marker is not the client's flag.
   const quoted = stop("claude", { session_id: "dirty", last_assistant_message: 'set \\"stop_hook_active\\": true' });
   assert.equal(JSON.parse(quoted.stdout).decision, "block");
+});
+
+// A host that starts hooks without the login shell's PATH (Cursor opened from
+// the macOS Dock, a Remote-SSH server started by a non-interactive shell) gives
+// the runner only system tools. The tests rebuild that: a PATH with just the
+// tools the runner uses, and a HOME that decides where Node lives.
+const RUNNER_TOOLS = ["git", "grep", "sed", "tr", "cat", "mktemp", "ls", "sort", "head", "tail", "cut", "tee", "rm", "rmdir", "sh", "sleep"];
+function minimalHostEnv(home: string, extraPath: string[] = []): NodeJS.ProcessEnv {
+  const tools = mkdtempSync(join(tmpdir(), "hk-hooks-tools-"));
+  for (const tool of RUNNER_TOOLS) {
+    const found = execFileSync("sh", ["-c", `command -v ${tool}`], { encoding: "utf8" }).trim();
+    symlinkSync(found, join(tools, tool));
+  }
+  return { HOME: home, PATH: [...extraPath, tools].join(":"), TMPDIR: tmpdir() };
+}
+const BASH = execFileSync("sh", ["-c", "command -v bash"], { encoding: "utf8" }).trim();
+function fakeNpx(dir: string, body: string): void {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "npx"), `#!/bin/sh\ncat >/dev/null\n${body}\n`, { mode: 0o755 });
+}
+function runStop(dir: string, agent: string, env: NodeJS.ProcessEnv, payload: Record<string, unknown>) {
+  const runner = join(dir, ".agents", "hooks", "harness-agent-hook.sh");
+  return spawnSync(BASH, [runner, agent, "stop"], { cwd: dir, input: JSON.stringify(payload), encoding: "utf8", env });
+}
+
+test("without npx on PATH, the runner uses nvm's newest installed Node", () => {
+  const dir = freshRepo();
+  assert.equal(installHooksCmd(dir, { stop: true, agents: ["cursor"] }), 0);
+  const home = mkdtempSync(join(tmpdir(), "hk-hooks-home-"));
+  // Lexically v9 sorts after v20; the runner must compare versions numerically.
+  fakeNpx(join(home, ".nvm", "versions", "node", "v9.11.2", "bin"), `printf '{"from":"v9"}\\n'`);
+  fakeNpx(join(home, ".nvm", "versions", "node", "v20.10.0", "bin"), `printf '{"from":"v20"}\\n'`);
+  const result = runStop(dir, "cursor", minimalHostEnv(home), { conversation_id: "gui", loop_count: 0 });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), { from: "v20" });
+});
+
+test("without npx on PATH, the runner prefers the version nvm.sh selects", () => {
+  const dir = freshRepo();
+  assert.equal(installHooksCmd(dir, { stop: true, agents: ["claude"] }), 0);
+  const home = mkdtempSync(join(tmpdir(), "hk-hooks-home-"));
+  fakeNpx(join(home, ".nvm", "versions", "node", "v22.1.0", "bin"), `printf '{"from":"newest"}\\n'`);
+  fakeNpx(join(home, "default-node", "bin"), `printf '{"from":"default"}\\n'`);
+  writeFileSync(join(home, ".nvm", "nvm.sh"), 'PATH="$HOME/default-node/bin:$PATH"\nexport PATH\n');
+  const result = runStop(dir, "claude", minimalHostEnv(home), { session_id: "gui" });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), { from: "default" });
+});
+
+test("an npx already on PATH wins over the fallback locations", () => {
+  const dir = freshRepo();
+  assert.equal(installHooksCmd(dir, { stop: true, agents: ["cursor"] }), 0);
+  const home = mkdtempSync(join(tmpdir(), "hk-hooks-home-"));
+  fakeNpx(join(home, ".nvm", "versions", "node", "v22.1.0", "bin"), `printf '{"from":"nvm"}\\n'`);
+  const onPath = join(mkdtempSync(join(tmpdir(), "hk-hooks-path-")), "bin");
+  fakeNpx(onPath, `printf '{"from":"path"}\\n'`);
+  const result = runStop(dir, "cursor", minimalHostEnv(home, [onPath]), { conversation_id: "terminal", loop_count: 0 });
+  assert.deepEqual(JSON.parse(result.stdout), { from: "path" });
+});
+
+// stderr as npm 10, npm 6 and Node print it: each ends with a line that says
+// where the log is or which Node ran, not what failed.
+const NPM_ETARGET = `npm error code ETARGET
+npm error notarget No matching version found for @erzhe/harness-kit@99.99.99.
+npm error notarget In most cases you or one of your dependencies are requesting
+npm error notarget a package version that doesn't exist.
+npm error A complete log of this run can be found in: /home/user/.npm/_logs/2026-12-18T08_05_46_862Z-debug-0.log
+`;
+const NPM_ENOTFOUND = `npm error code ENOTFOUND
+npm error syscall getaddrinfo
+npm error errno ENOTFOUND
+npm error network request to http://registry.invalid/@erzhe%2fharness-kit failed, reason: getaddrinfo ENOTFOUND registry.invalid
+npm error network This is a problem related to network connectivity.
+npm error network In most cases you are behind a proxy or have bad network settings.
+npm error network
+npm error network If you are behind a proxy, please make sure that the
+npm error network 'proxy' config is set properly.  See: 'npm help config'
+npm error A complete log of this run can be found in: /home/user/.npm/_logs/2026-12-18T08_11_37_602Z-debug-0.log
+`;
+const NPM6_E404 = `npm ERR! code E404
+npm ERR! 404 Not Found - GET https://registry.npmjs.org/@erzhe%2fharness-kit - Not found
+npm ERR! 404 
+npm ERR! 404  '@erzhe/harness-kit@99.99.99' is not in this registry.
+npm ERR! 404 You should bug the author to publish it (or use the name yourself!)
+
+npm ERR! A complete log of this run can be found in:
+npm ERR!     /Users/user/.npm/_logs/2026-12-18T08_00_00_000Z-debug-0.log
+`;
+const NODE_CRASH = `/home/user/.npm/_npx/0123456789abcdef/node_modules/@erzhe/harness-kit/dist/harness-kit.cjs:1
+throw new Error("boom: cannot read manifest")
+^
+
+Error: boom: cannot read manifest
+    at Object.<anonymous> (/home/user/.npm/_npx/0123456789abcdef/node_modules/@erzhe/harness-kit/dist/harness-kit.cjs:1:7)
+    at Module._compile (node:internal/modules/cjs/loader:1554:14)
+
+Node.js v22.23.1
+`;
+
+test("the runner tells the Agent why npx failed, not how npm or Node signed off", () => {
+  const dir = freshRepo();
+  assert.equal(installHooksCmd(dir, { stop: true, agents: ["claude", "cursor"] }), 0);
+  const home = mkdtempSync(join(tmpdir(), "hk-hooks-home-"));
+  const cases: Array<[string, string, RegExp]> = [
+    ["npm ETARGET", NPM_ETARGET, /\(npx exited 1: npm ETARGET: notarget No matching version found for @erzhe\/harness-kit@99\.99\.99\.\); run npx/],
+    ["npm ENOTFOUND", NPM_ENOTFOUND, /\(npx exited 1: npm ENOTFOUND: network request to http:\/\/registry\.invalid\/\S+ failed, reason: getaddrinfo ENOTFOUND registry\.invalid\); run npx/],
+    ["npm 6 E404", NPM6_E404, /\(npx exited 1: npm E404: 404 Not Found - GET https:\/\/registry\.npmjs\.org\/\S+ - Not found\); run npx/],
+    ["Node crash", NODE_CRASH, /\(npx exited 1: Error: boom: cannot read manifest\); run npx/],
+  ];
+  for (const [name, stderr, cause] of cases) {
+    const bin = join(mkdtempSync(join(tmpdir(), "hk-hooks-path-")), "bin");
+    const fixture = join(dirname(bin), "stderr.txt");
+    writeFileSync(fixture, stderr);
+    fakeNpx(bin, `cat '${fixture}' >&2\nexit 1`);
+    for (const agent of ["claude", "cursor"]) {
+      const result = runStop(dir, agent, minimalHostEnv(home, [bin]), { session_id: "dirty", conversation_id: "dirty", loop_count: 0 });
+      assert.equal(result.status, 0, `${name} / ${agent}`);
+      const body = JSON.parse(result.stdout);
+      const message: string = agent === "cursor" ? body.followup_message : body.reason;
+      assert.match(message, cause, `${name} / ${agent}`);
+      assert.doesNotMatch(message, /A complete log|Node\.js v/, `${name} / ${agent}`);
+      // The host log still gets npx's stderr, endings included.
+      assert.equal(result.stderr, stderr, `${name} / ${agent}`);
+    }
+  }
+});
+
+test("a cause with quotes and backslashes reaches the Agent as valid JSON", (t) => {
+  const dir = freshRepo();
+  assert.equal(installHooksCmd(dir, { stop: true, agents: ["claude", "cursor"] }), 0);
+  const failing = join(mkdtempSync(join(tmpdir(), "hk-hooks-path-")), "bin");
+  fakeNpx(failing, `printf '%s\\n' '  ERR  cannot read "C:\\work\\repo"' >&2\nexit 2`);
+  const emptyHome = mkdtempSync(join(tmpdir(), "hk-hooks-home-"));
+  const failed = runStop(dir, "claude", minimalHostEnv(emptyHome, [failing]), { session_id: "dirty" });
+  assert.equal(failed.status, 0);
+  const reason = JSON.parse(failed.stdout).reason;
+  assert.ok(reason.startsWith('harness-kit hook infrastructure failed (npx exited 2: ERR  cannot read "C:\\work\\repo"); run npx'), reason);
+  assert.match(reason, /blocks a turn only once/);
+
+  // No Node anywhere the runner looks.
+  if (["/opt/homebrew/bin/npx", "/usr/local/bin/npx"].some((path) => existsSync(path))) {
+    t.diagnostic("skipped the missing-npx case: this machine has a system npx the runner would find");
+    return;
+  }
+  const missing = runStop(dir, "cursor", minimalHostEnv(emptyHome), { conversation_id: "dirty", loop_count: 0 });
+  assert.equal(missing.status, 0);
+  assert.match(JSON.parse(missing.stdout).followup_message, /infrastructure failed \(npx is not on this hook's PATH .*without your shell environment\)/);
+});
+
+test("a host that kills a slow hook still logs npx's stderr, and the runner leaves no temp files", () => {
+  const dir = freshRepo();
+  assert.equal(installHooksCmd(dir, { stop: true, agents: ["claude"] }), 0);
+  const slow = join(mkdtempSync(join(tmpdir(), "hk-hooks-path-")), "bin");
+  fakeNpx(slow, `printf 'npm warn fetch retrying, slow registry\\n' >&2\nsleep 2\nprintf '{}\\n'`);
+  const scratch = mkdtempSync(join(tmpdir(), "hk-hooks-tmp-"));
+  const env = { ...minimalHostEnv(mkdtempSync(join(tmpdir(), "hk-hooks-home-")), [slow]), TMPDIR: scratch };
+  const runner = join(dir, ".agents", "hooks", "harness-agent-hook.sh");
+  const killed = spawnSync(BASH, [runner, "claude", "stop"], {
+    cwd: dir,
+    input: JSON.stringify({ session_id: "slow" }),
+    encoding: "utf8",
+    env,
+    timeout: 500,
+    killSignal: "SIGTERM",
+  });
+  // The host gave up: spawnSync timed out and sent SIGTERM, which the runner traps (exit 143).
+  assert.equal((killed.error as NodeJS.ErrnoException | undefined)?.code, "ETIMEDOUT");
+  assert.ok(killed.status === 143 || killed.signal === "SIGTERM", `status=${killed.status} signal=${killed.signal}`);
+  assert.match(killed.stderr, /npm warn fetch retrying, slow registry/);
+  assert.deepEqual(readdirSync(scratch).filter((name) => name.startsWith("harness-kit-hook.")), []);
 });
 
 test("the runner header names both commands that write it", () => {

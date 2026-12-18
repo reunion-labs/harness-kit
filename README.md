@@ -117,7 +117,8 @@ Stop Hook（可选）默认 **thin**：没有匹配的 delivery stamp 就 block�
 
 Stop 不会无限拦截：
 
-- **CLI 拿不到**（registry 或 npx 不可用）：runner 用 `npx --prefer-offline` 调用钉住的版本，缓存里有就不访问网络。仍然失败时，干净工作区（例如只读的 `claude -p` 查询）直接放行并提示；有改动时拦一次，客户端因此重跑的 Stop（`stop_hook_active` / Cursor `loop_count`）放行并标明“未验证”。
+- **宿主没带登录 shell 的 PATH**（从 macOS Dock 打开的 Cursor、由非交互 shell 拉起的 Remote-SSH server）：PATH 里没有 `npx` 时，runner 先 source nvm.sh，再依次找 nvm 已装的最新版本、Volta、fnm、asdf、mise、Homebrew（`/opt/homebrew/bin`、`/usr/local/bin`）。PATH 里已有的 `npx` 优先。
+- **CLI 拿不到**（registry 或 npx 不可用）：runner 用 `npx --prefer-offline` 调用钉住的版本，缓存里有就不访问网络。仍然失败时，提示里写明原因（npx 找不到，或 npx 的退出码加上 npm 的错误码和描述、Node 的第一条 Error 行；npm 末尾的日志路径和 Node 的版本行不算原因），干净工作区（例如只读的 `claude -p` 查询）直接放行并提示；有改动时拦一次，客户端因此重跑的 Stop（`stop_hook_active` / Cursor `loop_count`）放行并标明“未验证”。
 - **runner 文件缺失或异常退出**：客户端配置里的外层 Stop 命令先读下 hook 输入再交给 runner，所以兜底同样只拦一次；客户端重跑时放行，并提示改动未验证。
 - **CLI 能跑但 Agent 交付不了**：拦截后，如果客户端重跑的 Stop 面对的改动与上次拦截时一模一样，就放行并记为 lifecycle `loop-exit`，提示 Agent 在回复里说明“未验证”。`loop-exit` 不算门禁证据，Hook 状态显示 DEGRADED。只要文件有变化，就照常再拦。
 
