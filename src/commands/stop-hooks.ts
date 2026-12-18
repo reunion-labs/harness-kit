@@ -108,8 +108,15 @@ export function installedAgentHookRunnerScript(): string {
 AGENT="$1"
 EVENT="$2"
 ROOT=""
+# Why the CLI could not judge the change; shown to the Agent, not only to the host log.
+CAUSE=""
 # Clients always pipe the hook input; a manual probe from a terminal gets {}.
 if [ -t 0 ]; then PAYLOAD="{}"; else PAYLOAD="$(cat)"; fi
+
+# Text placed inside a JSON string: no control characters, escaped \\ and ".
+json_text() {
+  printf '%s' "$1" | tr '\\n\\r\\t' '   ' | tr -d '\\000-\\037' | sed 's/\\\\/\\\\\\\\/g; s/"/\\\\"/g'
+}
 
 # The client re-runs Stop after a block with stop_hook_active (Claude Code,
 # Codex) or a loop_count (Cursor); the host's own JSON, so a text match is enough.
@@ -128,7 +135,7 @@ worktree_clean() {
 # change. A clean worktree has nothing to judge, and a Stop the client re-runs
 # after one block is allowed with a warning, so an outage never loops a session.
 infrastructure_failure() {
-  message="harness-kit hook infrastructure failed; run npx -y @erzhe/harness-kit@${pkg.version} deliver manually"
+  message="harness-kit hook infrastructure failed\${CAUSE:+ ($CAUSE)}; run npx -y @erzhe/harness-kit@${pkg.version} deliver manually"
   if [ "$EVENT" = "stop" ]; then
     if worktree_clean || stop_continuing; then
       notice="$message. Stop allowed WITHOUT a delivery check; say in your reply that the change is not verified."
@@ -136,15 +143,15 @@ infrastructure_failure() {
       if [ "$AGENT" = "cursor" ]; then
         printf '{}\\n'
       elif [ "$AGENT" = "claude" ]; then
-        printf '{"systemMessage":"%s"}\\n' "$notice"
+        printf '{"systemMessage":"%s"}\\n' "$(json_text "$notice")"
       fi
       exit 0
     fi
     message="$message. If it cannot run here, stop again and say the change is not verified; this outage blocks a turn only once."
     if [ "$AGENT" = "cursor" ]; then
-      printf '{"followup_message":"%s"}\\n' "$message"
+      printf '{"followup_message":"%s"}\\n' "$(json_text "$message")"
     else
-      printf '{"decision":"block","reason":"%s"}\\n' "$message"
+      printf '{"decision":"block","reason":"%s"}\\n' "$(json_text "$message")"
     fi
     exit 0
   fi
@@ -152,19 +159,63 @@ infrastructure_failure() {
   exit 2
 }
 
-ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || infrastructure_failure
-cd "$ROOT" || infrastructure_failure
-[ -f .agents/manifest.yaml ] || infrastructure_failure
+# A host can start hooks without the login shell's PATH: Cursor opened from the
+# macOS Dock or Finder, or a Remote-SSH server started by a non-interactive
+# shell, has no nvm, Volta, fnm, asdf, mise or Homebrew entry, so npx is
+# "command not found". Only then, look in those locations; an npx already on
+# PATH always wins.
+find_npx() {
+  command -v npx >/dev/null 2>&1 && return 0
+  nvm_dir="\${NVM_DIR:-$HOME/.nvm}"
+  if [ -s "$nvm_dir/nvm.sh" ]; then
+    # nvm.sh switches to the user's default version when it is sourced.
+    . "$nvm_dir/nvm.sh" >/dev/null 2>&1
+    command -v npx >/dev/null 2>&1 && return 0
+  fi
+  newest=$(ls -1 "$nvm_dir/versions/node" 2>/dev/null | sed -n 's/^v\\([0-9][0-9.]*\\)$/\\1/p' | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)
+  for dir in \${newest:+"$nvm_dir/versions/node/v$newest/bin"} "$HOME/.volta/bin" \\
+    "$HOME/.local/share/fnm/aliases/default/bin" "$HOME/Library/Application Support/fnm/aliases/default/bin" \\
+    "$HOME/.asdf/shims" "$HOME/.local/share/mise/shims" /opt/homebrew/bin /usr/local/bin; do
+    if [ -x "$dir/npx" ]; then
+      PATH="$dir:$PATH"
+      export PATH
+      return 0
+    fi
+  done
+  return 1
+}
+
+ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || { CAUSE="not inside a Git work tree"; infrastructure_failure; }
+cd "$ROOT" || { CAUSE="cannot enter $ROOT"; infrastructure_failure; }
+[ -f .agents/manifest.yaml ] || { CAUSE=".agents/manifest.yaml is missing"; infrastructure_failure; }
 
 if [ -n "\${HARNESS_KIT_CMD:-}" ]; then
   output=$(printf '%s' "$PAYLOAD" | \$HARNESS_KIT_CMD hook-event --repo "$ROOT" --agent "$AGENT" --event "$EVENT")
+  code=$?
+  [ "$code" -eq 0 ] || CAUSE="HARNESS_KIT_CMD exited $code"
 else
+  find_npx || {
+    CAUSE="npx is not on this hook's PATH and was not found under nvm, Volta, fnm, asdf, mise or Homebrew; the host started the hook without your shell environment"
+    infrastructure_failure
+  }
   # Resolve the pinned package outside the target repository. npm otherwise
   # mistakes a same-named source checkout for the requested published package.
   # The pinned version never changes, so a cached copy needs no registry round trip.
-  output=$(cd "\${TMPDIR:-/tmp}" && printf '%s' "$PAYLOAD" | npx --prefer-offline -y @erzhe/harness-kit@${pkg.version} hook-event --repo "$ROOT" --agent "$AGENT" --event "$EVENT")
+  # Its stderr still reaches the host log; the last line also names the cause.
+  err_file=$(mktemp "\${TMPDIR:-/tmp}/harness-kit-hook.XXXXXX" 2>/dev/null) || err_file=""
+  if [ -n "$err_file" ]; then
+    output=$(cd "\${TMPDIR:-/tmp}" && printf '%s' "$PAYLOAD" | npx --prefer-offline -y @erzhe/harness-kit@${pkg.version} hook-event --repo "$ROOT" --agent "$AGENT" --event "$EVENT" 2>"$err_file")
+    code=$?
+    cat "$err_file" >&2
+    detail=$(grep -v '^[[:space:]]*$' "$err_file" | tail -n 1 | cut -c1-300)
+    rm -f "$err_file"
+  else
+    output=$(cd "\${TMPDIR:-/tmp}" && printf '%s' "$PAYLOAD" | npx --prefer-offline -y @erzhe/harness-kit@${pkg.version} hook-event --repo "$ROOT" --agent "$AGENT" --event "$EVENT")
+    code=$?
+    detail=""
+  fi
+  [ "$code" -eq 0 ] || CAUSE="npx exited $code\${detail:+: $detail}"
 fi
-code=$?
 [ "$code" -eq 0 ] || infrastructure_failure
 [ -n "$output" ] && printf '%s\\n' "$output"
 exit 0
