@@ -15,8 +15,6 @@ Reproduced on a downstream repository copy (0.9.1 runner, one changed file, Curs
 - With the login PATH, the runner blocks with the normal "run deliver" message.
 - With `env -i HOME=$HOME PATH=/usr/bin:/bin:/usr/sbin:/sbin`, the runner prints `npx: command not found` to stderr and blocks with the infrastructure-failed message.
 
-A sibling hook installer in the same organization had already met this. Its loader starts with "Cursor GUI launches with minimal PATH (no nvm/brew)" and sources nvm and adds Homebrew before calling node.
-
 ## Decisions
 
 1. **The runner looks for `npx` only when PATH has none.**
@@ -27,8 +25,13 @@ A sibling hook installer in the same organization had already met this. Its load
    - Not done: reading the user's shell rc files, or caching a found path. rc files can prompt, print, or be slow. A cache would keep a removed Node.
 2. **An infrastructure failure names its cause.**
    - The message becomes `harness-kit hook infrastructure failed (<cause>); run … deliver manually`. Without a cause the text is unchanged.
-   - Causes: not inside a Git work tree, `.agents/manifest.yaml` missing, `npx` not found (with the locations searched and the reason), `npx exited <code>: <last stderr line>`, `HARNESS_KIT_CMD exited <code>`.
-   - npx's stderr is captured in a temp file under `${TMPDIR:-/tmp}`, then still written to the host's stderr. Only its last non-empty line, cut to 300 characters, goes into the message. If `mktemp` fails the runner falls back to the old uncaptured call.
+   - Causes: not inside a Git work tree, `.agents/manifest.yaml` missing, `npx` not found (with the locations searched and the reason), `npx exited <code>: <reason>`, `HARNESS_KIT_CMD exited <code>`.
+   - The reason is not npx's last stderr line. npm ends with `npm error A complete log of this run can be found in: …` (npm 6: two lines, the second only a path), and an uncaught exception ends with `Node.js vX`. The first review of this change, run with a version that does not exist, showed `npx exited 1: npm error A complete log of this run …`, so the real `notarget` never reached the Agent. The runner takes, in order:
+     - npm's `code` line and the first description after it, skipping field lines (`syscall`, `errno`, `path`, `dest`), e.g. `npm ETARGET: notarget No matching version found for …`
+     - the first JavaScript error line (`Error: …`, `TypeError: …`, `Error [ERR_X]: …`)
+     - otherwise the last non-empty line that is none of those endings, with leading blanks removed
+     - It is cut to 300 characters. GNU `cut -c` counts bytes, so a multibyte character can be split. The client decodes it as U+FFFD and the JSON stays valid, so this is accepted.
+   - npx's stderr goes through `tee`: the host gets it as it is written, as with 0.9.1, and a private copy names the cause. A host that kills a slow hook (Cursor's hook timeout, for example) still logs what npm said before the kill. The copy and npx's exit status live in a `mktemp -d` directory. It is removed on EXIT, and HUP / INT / TERM exit through that trap. If `mktemp` fails, the runner falls back to the old uncaptured call.
    - The text goes through `json_text` (control characters dropped, `\` and `"` escaped) before it is placed in the client's JSON. Before this, the runner's messages were constant and needed no escaping.
 3. **Nothing else about the Stop protocol changes.** A clean worktree is still allowed, a dirty one is blocked once, and the client's re-run (`stop_hook_active` / Cursor `loop_count`) is allowed with "not verified".
 
@@ -42,9 +45,12 @@ A sibling hook installer in the same organization had already met this. Its load
   - The highest nvm version is chosen numerically.
   - The version nvm.sh selects wins over the highest installed one.
   - An `npx` on PATH wins over every fallback.
-  - The npx exit code and last stderr line (with quotes and a backslash) reach the Agent as valid JSON and still reach stderr.
+  - Real-shaped stderr: npm 10 ETARGET and ENOTFOUND, npm 6 E404 (two-line log path), and a Node crash with a stack. Each must reach the Agent as its npm code and description, or its `Error:` line, never as the log-path or `Node.js v` ending. The host's stderr must stay byte for byte.
+  - A cause with quotes and backslashes reaches the Agent as valid JSON.
+  - A host timeout (SIGTERM after 0.5 s) still leaves npm's first stderr line in the host log and no `harness-kit-hook.*` directory in `TMPDIR`.
   - With no Node anywhere, the message names the cause. This case is skipped on a machine with a system `npx` in `/opt/homebrew/bin` or `/usr/local/bin`.
-  - Three of the four tests fail on the 0.9.1 runner. The PATH-wins test passes on both and guards the unchanged path.
+  - On the 0.9.1 runner, every test except the PATH-wins one fails; that one guards the unchanged path. The three cause and kill tests also fail on the first version of this change.
+- End to end with the real npm, a runner pinned to a version that does not exist, a minimal PATH, and bash and dash: the Agent sees `npx exited 1: npm ETARGET: notarget No matching version found for @erzhe/harness-kit@99.99.99.` With the published 0.9.1 pinned instead, the normal "run deliver" block still comes through the new stdout/stderr plumbing, and a clean worktree is allowed with `{}`.
 - The same downstream copy with the new runner under the minimal PATH finds nvm's Node, runs `hook-event`, and blocks with the normal "run deliver" message.
 
 ## Open

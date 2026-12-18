@@ -185,6 +185,25 @@ find_npx() {
   return 1
 }
 
+# npm ends its output with where its log is and Node with its own version, so
+# the last line rarely says what failed. Prefer npm's error code with its first
+# description, then the first JavaScript Error line, then the last line that is
+# none of those endings.
+failure_detail() {
+  npm_code=$(sed -n -E 's/^npm (error|ERR!) code ([^ ]+).*$/\\2/p' "$1" | head -n 1)
+  if [ -n "$npm_code" ]; then
+    npm_text=$(sed -n -E '/^npm (error|ERR!) (code|syscall|errno|path|dest|A complete log)( |$)/d; s/^npm (error|ERR!) +//p' "$1" | grep -v -E '^[[:space:]]*$|^/' | head -n 1)
+    printf 'npm %s%s\\n' "$npm_code" "\${npm_text:+: $npm_text}"
+    return 0
+  fi
+  js_error=$(grep -E '^[A-Za-z]*(Error|Exception)( \\[[A-Za-z0-9_]+\\])?:' "$1" | head -n 1)
+  if [ -n "$js_error" ]; then
+    printf '%s\\n' "$js_error"
+    return 0
+  fi
+  grep -v -E '^[[:space:]]*$|A complete log of this run|^Node\\.js v[0-9]|^npm (error|ERR!)[[:space:]]*(/.*)?$' "$1" | tail -n 1 | sed 's/^[[:space:]]*//'
+}
+
 ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || { CAUSE="not inside a Git work tree"; infrastructure_failure; }
 cd "$ROOT" || { CAUSE="cannot enter $ROOT"; infrastructure_failure; }
 [ -f .agents/manifest.yaml ] || { CAUSE=".agents/manifest.yaml is missing"; infrastructure_failure; }
@@ -201,14 +220,18 @@ else
   # Resolve the pinned package outside the target repository. npm otherwise
   # mistakes a same-named source checkout for the requested published package.
   # The pinned version never changes, so a cached copy needs no registry round trip.
-  # Its stderr still reaches the host log; the last line also names the cause.
-  err_file=$(mktemp "\${TMPDIR:-/tmp}/harness-kit-hook.XXXXXX" 2>/dev/null) || err_file=""
-  if [ -n "$err_file" ]; then
-    output=$(cd "\${TMPDIR:-/tmp}" && printf '%s' "$PAYLOAD" | npx --prefer-offline -y @erzhe/harness-kit@${pkg.version} hook-event --repo "$ROOT" --agent "$AGENT" --event "$EVENT" 2>"$err_file")
-    code=$?
-    cat "$err_file" >&2
-    detail=$(grep -v '^[[:space:]]*$' "$err_file" | tail -n 1 | cut -c1-300)
-    rm -f "$err_file"
+  # npx's stderr reaches the host as it is written, so a host that kills a slow
+  # hook still logs what npm said; a private copy names the cause.
+  tmp_dir=$(mktemp -d "\${TMPDIR:-/tmp}/harness-kit-hook.XXXXXX" 2>/dev/null) || tmp_dir=""
+  if [ -n "$tmp_dir" ]; then
+    trap 'rm -f "$tmp_dir/stderr" "$tmp_dir/status"; rmdir "$tmp_dir" 2>/dev/null' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    output=$( { { cd "\${TMPDIR:-/tmp}" && printf '%s' "$PAYLOAD" | npx --prefer-offline -y @erzhe/harness-kit@${pkg.version} hook-event --repo "$ROOT" --agent "$AGENT" --event "$EVENT" 2>&1 1>&4 4>&-; echo "$?" >"$tmp_dir/status"; } | tee "$tmp_dir/stderr" >&2 4>&-; } 4>&1 )
+    code=$(cat "$tmp_dir/status" 2>/dev/null)
+    [ -n "$code" ] || code=1
+    detail=$(failure_detail "$tmp_dir/stderr" | cut -c1-300)
   else
     output=$(cd "\${TMPDIR:-/tmp}" && printf '%s' "$PAYLOAD" | npx --prefer-offline -y @erzhe/harness-kit@${pkg.version} hook-event --repo "$ROOT" --agent "$AGENT" --event "$EVENT")
     code=$?
