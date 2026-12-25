@@ -981,6 +981,20 @@ test("staging or committing the delivered content does not undo the delivery", (
   assert.equal(stopVerdict(repo, payload), "block");
 });
 
+test("staging other bytes than the delivered file holds is not a delivery", () => {
+  const repo = fixture();
+  const payload = fixtureSession(repo, "deliver-then-stage-something-else", "startup");
+  write(repo, "src/core.ts", "export const value = 2;\n");
+  write(repo, "test/core.test.ts", "// covers 2\n");
+  deliver(repo);
+  assert.equal(stopVerdict(repo, payload), "quiet");
+  // The index gets 99; the file on disk goes back to the delivered 2.
+  write(repo, "src/core.ts", "export const value = 99;\n");
+  execFileSync("git", ["add", "src/core.ts"], { cwd: repo });
+  write(repo, "src/core.ts", "export const value = 2;\n");
+  assert.equal(stopVerdict(repo, payload), "block", "what would be committed was never checked");
+});
+
 test("a delivery stamp without a content fingerprint is matched exactly, as before 0.10.0", () => {
   const repo = fixture();
   const payload = fixtureSession(repo, "old-stamp", "startup");

@@ -517,6 +517,20 @@ test("movedStampEvidence never turns a failed or outdated delivery into an accep
   execFileSync("git", ["add", "."], { cwd: failing });
   assert.equal(movedStampEvidence(failing, resolveChangeScope(failing)), null);
 
+  // Staging other bytes than the delivered file holds: what would be committed was never checked.
+  const partial = fixture();
+  startTaskRecord({ repo: partial });
+  write(partial, "src/core.ts", "export const value = 2;\n");
+  write(partial, "test/core.test.ts", "// covers 2\n");
+  assert.equal(captureJson(() => deliverCmd(partial, { json: true })).json.status, "accepted");
+  write(partial, "src/core.ts", "export const value = 99;\n");
+  execFileSync("git", ["add", "src/core.ts"], { cwd: partial });
+  write(partial, "src/core.ts", "export const value = 2;\n");
+  assert.equal(movedStampEvidence(partial, resolveChangeScope(partial)), null, "the index holds 99, the disk the delivered 2");
+  // Staging the delivered bytes after all is the plain move again.
+  execFileSync("git", ["add", "."], { cwd: partial });
+  assert.ok(movedStampEvidence(partial, resolveChangeScope(partial)));
+
   // The manifest changed what must run after the delivery: the plan is no longer the one that ran.
   const replanned = fixture();
   startTaskRecord({ repo: replanned });

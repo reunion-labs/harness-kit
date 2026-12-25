@@ -119,7 +119,7 @@ Stop 只在有新改动要判的时候出现（0.10.0 起）：
 
 - **工作区和会话开始时一样就不拦**：工作区和 SessionStart 时一模一样（包括上一个会话留下的未交付改动）时，Stop 直接放行，不输出任何提示，lifecycle 记为 `unchanged`。这次对话一旦改了文件、暂存或提交，整份改动照常判。别的会话同时在改同一个工作区，或会话中途 `git pull`、切分支，工作区就和开始时不一样了，仍然会拦。
 - **同一份改动只拦一次**：拦截之后，同一个会话里只要改动指纹没变，下一次 Stop 放行并提示“未验证”（lifecycle `loop-exit`），再往后的 Stop 不再提示。文件再有任何变化，照常再拦。这个记号保留 24 小时。
-- **交付之后再暂存或提交不用重跑**：`deliver` accepted 之后 `git add` 或 `git commit`，只要磁盘上的内容和交付时一样、任务 base 没变，Stop 照样认这次交付。`deliver`、`evidence`、`ci` 自己仍按精确指纹判，这条只对 Stop 生效。
+- **交付之后再暂存或提交不用重跑**：`deliver` accepted 之后 `git add` 或 `git commit`，只要磁盘上的内容和交付时一样、任务 base 没变，Stop 照样认这次交付；暂存进去的内容和磁盘上的文件不一样（部分暂存）不算，照常拦。`deliver`、`evidence`、`ci` 自己仍按精确指纹判，这条只对 Stop 生效。
 - **压缩和恢复会话**：客户端压缩对话（SessionStart 的 `source` 是 `compact`）时沿用原来的任务 base，会话里已提交的改动留在范围内，已经 accepted 的交付戳也不会因此失效。恢复对话（`resume`）时，上一次 Stop 是正常放行、工作区又干净，才从当前 HEAD 重新起算，这样会话外别人的提交不会算到这次对话头上；其余情况沿用原来的 base。没带 `source` 的重复 SessionStart 按压缩处理。
 - **不再每轮启动 npx**：runner 先用本机缓存的同版本 CLI（`${XDG_CACHE_HOME:-~/.cache}/harness-kit/<版本>/harness-kit.cjs`，可用 `HARNESS_KIT_CACHE_DIR` 换位置，只认绝对路径），直接 `node` 启动；没有缓存才走 `npx`。`install-hooks`、`upgrade` 和任何一次经 npx 跑起来的 hook 都会写这份缓存，所以每个版本在每台机器上最多走一次 npx。缓存跑不起来时退回 npx，那次运行按内容比对后重写。能跑起来但内容不对的缓存（比如把本地构建手工放进去）没有人会发现：发布前在本机试装过的机器，发布后先删掉这个目录。
 

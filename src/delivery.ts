@@ -241,9 +241,13 @@ export function coveringStampEvidence(repoInput: string, scope: ChangeScope): Va
  * ran on the files in the worktree and those bytes are unchanged, so the
  * lifecycle Stop still honors the delivery. `deliver`, `evidence` and `ci`
  * keep judging by the exact change fingerprint; this is only for the Stop.
+ * A path whose staged content differs from the file on disk is not such a
+ * move: what would be committed is not what the checks ran on.
  */
 export function movedStampEvidence(repoInput: string, scope: ChangeScope): ValidationEvidence | null {
   if (scope.changes.files.length === 0) return null;
+  const staged = new Set(scope.changes.entries.filter((entry) => entry.layer === "index").map((entry) => entry.path));
+  if (scope.changes.entries.some((entry) => entry.layer !== "index" && staged.has(entry.path))) return null;
   try {
     const repo = canonicalTarget(repoInput);
     const evidence = readLatestValidationSession(repo)?.lastEvidence;

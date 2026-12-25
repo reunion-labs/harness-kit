@@ -268,7 +268,7 @@ modules:
       - 工作区与 SessionStart 初始指纹完全相同的 Stop 放行且不提示（reason=unchanged），不算门禁证据；thin 模式先看戳再看这条，戳仍覆盖时要记 stamp；hook 首次见到的会话若 source 为 compact / resume / fork 且工作区有改动，不记初始指纹
       - 同一份改动一个会话只拦一次：stop-guard 指纹相同就放行（不依赖客户端重跑标记），第一次提示未验证，之后静默，记 lifecycle reason=loop-exit，永远不算门禁证据；任何新改动照常再拦；范围算不出时记号必须带工作区指纹，不能是固定字符串
       - 重复的 SessionStart 按 source 处理：compact、未知或缺失沿用 base；resume 仅在上次 Stop 正常放行且工作区干净时重记；只写会话文件，不得移动 latest 指针（会盖掉仍有效的交付戳）；沿用时任务记录不存在要补写
-      - Stop 认戳先精确、后按内容：交付证据的 contentFingerprint（base + 各改动路径的磁盘内容）相同、base 和计划指纹未变即放行，用于 deliver 之后的 git add / commit；deliver、evidence、ci 的结论只看精确指纹，不得改
+      - Stop 认戳先精确、后按内容：交付证据的 contentFingerprint（base + 各改动路径的磁盘内容）相同、base 和计划指纹未变即放行，用于 deliver 之后的 git add / commit；暂存内容与磁盘不同的路径（部分暂存）不算；deliver、evidence、ci 的结论只看精确指纹，不得改
       - 客户端配置里的外层 Stop 命令先把 stdin 读进变量再交给 runner，兜底的 stop_hook_active 守卫读这份副本（runner 读完 stdin 后崩溃也只拦一次），放行时同样提示未验证；改命令形状时把旧形状留在 isInstalledAgentHookCommand 的识别里，HARNESS_KIT_CMD override 放在 runner 调用之前
       - 会话中途刷新 hook（upgrade / install-hooks）后，Stop 只在当前 runner 就是本版本、且除 Harness 自己的条目外客户端配置与 SessionStart 时一致才 rebind；第三方改动、linked Codex 一律要新会话
   - name: managed-generation
