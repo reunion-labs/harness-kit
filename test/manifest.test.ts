@@ -94,7 +94,14 @@ test("the repository impact map records the 0.7.2 rollout decisions", () => {
 test("the repository impact map records the 0.8.0 rollout decisions", () => {
   const manifest = loadManifest(REPO);
   const module = (name: string) => manifest.modules?.find((item) => item.name === name);
-  assert.ok(module("agent-hooks")?.pitfalls?.some((pitfall) => /CLI 不可用时干净工作区放行.*绝不无限拦截/.test(pitfall)));
+  assert.ok(module("agent-hooks")?.pitfalls?.some((pitfall) => /CLI 不可用是门禁自己的故障.*每份改动每个会话只拦一次.*绝不无限拦截/.test(pitfall)));
+  assert.ok(module("agent-hooks")?.pitfalls?.some((pitfall) => /记录按会话存.*分不清是谁的改动.*不得静默放行/.test(pitfall)));
+  // 0.10.0: hooks judge changes, not turns.
+  assert.ok(module("agent-hooks")?.pitfalls?.some((pitfall) => /本机缓存的同版本 CLI.*源码检出和本地构建不写/.test(pitfall)));
+  assert.ok(module("agent-hooks")?.pitfalls?.some((pitfall) => /reason=unchanged.*不算门禁证据/.test(pitfall)));
+  assert.ok(module("agent-hooks")?.pitfalls?.some((pitfall) => /同一份改动一个会话只拦一次.*不依赖客户端重跑标记.*记号必须带工作区指纹/.test(pitfall)));
+  assert.ok(module("agent-hooks")?.pitfalls?.some((pitfall) => /重复的 SessionStart 按 source 处理.*不得移动 latest 指针/.test(pitfall)));
+  assert.ok(module("agent-hooks")?.pitfalls?.some((pitfall) => /先精确、后按内容.*deliver、evidence、ci 的结论只看精确指纹/.test(pitfall)));
   assert.ok(module("agent-hooks")?.pitfalls?.some((pitfall) => /loop-exit/.test(pitfall)));
   assert.ok(module("managed-generation")?.pitfalls?.some((pitfall) => /普通 sync 不创建首个 AGENTS\.md/.test(pitfall)));
   assert.ok(module("managed-generation")?.pitfalls?.some((pitfall) => /worktree 证据/.test(pitfall)));

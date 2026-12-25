@@ -1,6 +1,7 @@
 import { chmodSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import pkg from "../../package.json";
+import { cacheRunningCli } from "../cli-cache";
 import {
   commitCodexLinkedInstall,
   isLinkedGitWorktree,
@@ -131,32 +132,126 @@ worktree_clean() {
   [ -z "$changes" ]
 }
 
+# The session this hook input belongs to, as a file-safe key; fails when the
+# input names none. The host's own JSON, so a text match is enough.
+session_key() {
+  sid=$(printf '%s' "$PAYLOAD" | sed -n 's/.*"session_id"[[:space:]]*:[[:space:]]*"\\([^"\\\\]*\\)".*/\\1/p' | head -n 1)
+  [ -n "$sid" ] || sid=$(printf '%s' "$PAYLOAD" | sed -n 's/.*"conversation_id"[[:space:]]*:[[:space:]]*"\\([^"\\\\]*\\)".*/\\1/p' | head -n 1)
+  [ -n "$sid" ] || return 1
+  printf '%s:%s' "$AGENT" "$sid" | git hash-object --stdin 2>/dev/null
+}
+
+# Where this session's outage record lives, in the Git admin directory. One per
+# session: another session's SessionStart or Stop never answers for this one.
+outage_marker() {
+  [ -n "$ROOT" ] || return 1
+  key=$(session_key) || return 1
+  [ -n "$key" ] || return 1
+  admin=$(git -C "$ROOT" rev-parse --absolute-git-dir 2>/dev/null) || return 1
+  printf '%s/harness-kit/outage/%s\\n' "$admin" "$key"
+}
+
+# Untracked paths git can hash: readable regular files. A nested repository or
+# a dangling link would end git hash-object --stdin-paths before the files
+# listed after it.
+hashable() {
+  [ -f "$1" ] && [ -r "$1" ]
+}
+
+# HEAD, the changed paths, and the content behind them (staged, unstaged, and
+# untracked files as blob ids), reduced to one id. Nothing is written to Git.
+# Untracked entries that cannot be hashed are listed by name, first, so the
+# id does not depend on how two output streams interleave.
+worktree_state() {
+  untracked=$(git -C "$ROOT" -c core.quotePath=false ls-files --others --exclude-standard 2>/dev/null)
+  {
+    git -C "$ROOT" rev-parse HEAD 2>/dev/null
+    git -C "$ROOT" status --porcelain --untracked-files=all 2>/dev/null
+    git -C "$ROOT" diff --cached --no-ext-diff --binary 2>/dev/null
+    git -C "$ROOT" diff --no-ext-diff --binary 2>/dev/null
+    [ -z "$untracked" ] || (
+      cd "$ROOT" || exit 0
+      printf '%s\\n' "$untracked" | while IFS= read -r path; do hashable "$path" || printf 'unhashed %s\\n' "$path"; done
+      printf '%s\\n' "$untracked" | while IFS= read -r path; do ! hashable "$path" || printf '%s\\n' "$path"; done | git hash-object --stdin-paths 2>/dev/null
+    )
+  } | git hash-object --stdin 2>/dev/null
+}
+
+write_outage() {
+  mkdir -p "\${1%/*}" 2>/dev/null && printf '%s\\n' "$2" >"$1" 2>/dev/null
+  return 0
+}
+
+# A conversation that begins now, by the client's own word (startup, clear). A
+# compacted, resumed or forked one, or an input that does not say, may already
+# hold changes of its own.
+session_begins() {
+  printf '%s' "$PAYLOAD" | grep -Eq '"source"[[:space:]]*:[[:space:]]*"(startup|clear)"'
+}
+
+allow_quietly() {
+  echo "$1" >&2
+  [ "$AGENT" = "cursor" ] && printf '{}\\n'
+  exit 0
+}
+
+allow_with_notice() {
+  echo "$1" >&2
+  if [ "$AGENT" = "cursor" ]; then
+    printf '{}\\n'
+  elif [ "$AGENT" = "claude" ]; then
+    printf '{"systemMessage":"%s"}\\n' "$(json_text "$1")"
+  fi
+  exit 0
+}
+
 # Without the CLI (registry or npx unreachable) the gate cannot judge the
-# change. A clean worktree has nothing to judge, and a Stop the client re-runs
-# after one block is allowed with a warning, so an outage never loops a session.
+# change. That is the gate's outage, not the Agent's. SessionStart never fails
+# for it. A Stop is silent only when the worktree is exactly what this session
+# recorded: the state its SessionStart found, or one it already reported. A new
+# change is blocked once, so the Agent can run deliver from its own shell, and
+# passes with a notice the next time. Whenever it is unclear whose change it is
+# (no session id, no record of how the session began), the answer is one notice
+# or one block, never silence.
 infrastructure_failure() {
   message="harness-kit hook infrastructure failed\${CAUSE:+ ($CAUSE)}; run npx -y @erzhe/harness-kit@${pkg.version} deliver manually"
-  if [ "$EVENT" = "stop" ]; then
-    if worktree_clean || stop_continuing; then
-      notice="$message. Stop allowed WITHOUT a delivery check; say in your reply that the change is not verified."
-      echo "$notice" >&2
-      if [ "$AGENT" = "cursor" ]; then
-        printf '{}\\n'
-      elif [ "$AGENT" = "claude" ]; then
-        printf '{"systemMessage":"%s"}\\n' "$(json_text "$notice")"
-      fi
-      exit 0
-    fi
-    message="$message. If it cannot run here, stop again and say the change is not verified; this outage blocks a turn only once."
-    if [ "$AGENT" = "cursor" ]; then
-      printf '{"followup_message":"%s"}\\n' "$(json_text "$message")"
-    else
-      printf '{"decision":"block","reason":"%s"}\\n' "$(json_text "$message")"
-    fi
+  marker=$(outage_marker) || marker=""
+  state=""
+  [ -z "$marker" ] || state=$(worktree_state)
+  [ -n "$state" ] || marker=""
+  if [ "$EVENT" != "stop" ]; then
+    if [ -n "$marker" ] && [ ! -e "$marker" ] && session_begins; then write_outage "$marker" "$state"; fi
+    echo "$message" >&2
     exit 0
   fi
-  echo "$message" >&2
-  exit 2
+  recorded=""
+  [ -z "$marker" ] || recorded=$(cat "$marker" 2>/dev/null)
+  if [ -n "$marker" ] && [ "$recorded" = "$state" ]; then
+    allow_quietly "$message. Stop allowed WITHOUT a delivery check: the worktree is as this session last recorded it."
+  fi
+  unverified="$message. Stop allowed WITHOUT a delivery check; say in your reply that the change is not verified."
+  if worktree_clean; then
+    # Nothing uncommitted, but commits this session made cannot be seen from here.
+    [ -z "$marker" ] || write_outage "$marker" "$state"
+    allow_with_notice "$message. Stop allowed WITHOUT a delivery check: the worktree is clean, so only commits made in this session can be unverified; say so in your reply if it made any."
+  fi
+  if [ -n "$marker" ]; then
+    if [ "$recorded" = "$state pending" ] || stop_continuing; then
+      write_outage "$marker" "$state"
+      allow_with_notice "$unverified"
+    fi
+    write_outage "$marker" "$state pending"
+  elif stop_continuing; then
+    # No session to remember by: the client's re-run marker bounds the loop.
+    allow_with_notice "$unverified"
+  fi
+  message="$message. If it cannot run here, stop again and say the change is not verified; this outage blocks a change only once."
+  if [ "$AGENT" = "cursor" ]; then
+    printf '{"followup_message":"%s"}\\n' "$(json_text "$message")"
+  else
+    printf '{"decision":"block","reason":"%s"}\\n' "$(json_text "$message")"
+  fi
+  exit 0
 }
 
 # A host can start hooks without the login shell's PATH: Cursor opened from the
@@ -213,31 +308,51 @@ if [ -n "\${HARNESS_KIT_CMD:-}" ]; then
   code=$?
   [ "$code" -eq 0 ] || CAUSE="HARNESS_KIT_CMD exited $code"
 else
-  find_npx || {
-    CAUSE="npx is not on this hook's PATH and was not found under nvm, Volta, fnm, asdf, mise or Homebrew; the host started the hook without your shell environment"
-    infrastructure_failure
-  }
-  # Resolve the pinned package outside the target repository. npm otherwise
-  # mistakes a same-named source checkout for the requested published package.
-  # The pinned version never changes, so a cached copy needs no registry round trip.
-  # npx's stderr reaches the host as it is written, so a host that kills a slow
-  # hook still logs what npm said; a private copy names the cause.
-  tmp_dir=$(mktemp -d "\${TMPDIR:-/tmp}/harness-kit-hook.XXXXXX" 2>/dev/null) || tmp_dir=""
-  if [ -n "$tmp_dir" ]; then
-    trap 'rm -f "$tmp_dir/stderr" "$tmp_dir/status"; rmdir "$tmp_dir" 2>/dev/null' EXIT
-    trap 'exit 129' HUP
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
-    output=$( { { cd "\${TMPDIR:-/tmp}" && printf '%s' "$PAYLOAD" | npx --prefer-offline -y @erzhe/harness-kit@${pkg.version} hook-event --repo "$ROOT" --agent "$AGENT" --event "$EVENT" 2>&1 1>&4 4>&-; echo "$?" >"$tmp_dir/status"; } | tee "$tmp_dir/stderr" >&2 4>&-; } 4>&1 )
-    code=$(cat "$tmp_dir/status" 2>/dev/null)
-    [ -n "$code" ] || code=1
-    detail=$(failure_detail "$tmp_dir/stderr" | cut -c1-300)
-  else
-    output=$(cd "\${TMPDIR:-/tmp}" && printf '%s' "$PAYLOAD" | npx --prefer-offline -y @erzhe/harness-kit@${pkg.version} hook-event --repo "$ROOT" --agent "$AGENT" --event "$EVENT")
+  find_npx
+  have_npx=$?
+  code=""
+  # The pinned CLI, cached by an earlier run of this exact version: no npm
+  # start-up and no registry round trip on every turn. A missing or damaged
+  # copy falls back to npx, whose run writes the copy again.
+  # Absolute directories only: a relative one would mean a different place
+  # here than where the CLI wrote the copy.
+  cache_root="\${XDG_CACHE_HOME:-}"
+  case "$cache_root" in /*) ;; *) cache_root="$HOME/.cache" ;; esac
+  cache_dir="\${HARNESS_KIT_CACHE_DIR:-}"
+  case "$cache_dir" in /*) ;; *) cache_dir="$cache_root/harness-kit" ;; esac
+  cached="$cache_dir/${pkg.version}/harness-kit.cjs"
+  if [ -s "$cached" ] && command -v node >/dev/null 2>&1; then
+    output=$(printf '%s' "$PAYLOAD" | node "$cached" hook-event --repo "$ROOT" --agent "$AGENT" --event "$EVENT")
     code=$?
-    detail=""
+    [ "$code" -eq 0 ] || code=""
   fi
-  [ "$code" -eq 0 ] || CAUSE="npx exited $code\${detail:+: $detail}"
+  if [ -z "$code" ]; then
+    [ "$have_npx" -eq 0 ] || {
+      CAUSE="npx is not on this hook's PATH and was not found under nvm, Volta, fnm, asdf, mise or Homebrew; the host started the hook without your shell environment"
+      infrastructure_failure
+    }
+    # Resolve the pinned package outside the target repository. npm otherwise
+    # mistakes a same-named source checkout for the requested published package.
+    # The pinned version never changes, so a cached copy needs no registry round trip.
+    # npx's stderr reaches the host as it is written, so a host that kills a slow
+    # hook still logs what npm said; a private copy names the cause.
+    tmp_dir=$(mktemp -d "\${TMPDIR:-/tmp}/harness-kit-hook.XXXXXX" 2>/dev/null) || tmp_dir=""
+    if [ -n "$tmp_dir" ]; then
+      trap 'rm -f "$tmp_dir/stderr" "$tmp_dir/status"; rmdir "$tmp_dir" 2>/dev/null' EXIT
+      trap 'exit 129' HUP
+      trap 'exit 130' INT
+      trap 'exit 143' TERM
+      output=$( { { cd "\${TMPDIR:-/tmp}" && printf '%s' "$PAYLOAD" | npx --prefer-offline -y @erzhe/harness-kit@${pkg.version} hook-event --repo "$ROOT" --agent "$AGENT" --event "$EVENT" 2>&1 1>&4 4>&-; echo "$?" >"$tmp_dir/status"; } | tee "$tmp_dir/stderr" >&2 4>&-; } 4>&1 )
+      code=$(cat "$tmp_dir/status" 2>/dev/null)
+      [ -n "$code" ] || code=1
+      detail=$(failure_detail "$tmp_dir/stderr" | cut -c1-300)
+    else
+      output=$(cd "\${TMPDIR:-/tmp}" && printf '%s' "$PAYLOAD" | npx --prefer-offline -y @erzhe/harness-kit@${pkg.version} hook-event --repo "$ROOT" --agent "$AGENT" --event "$EVENT")
+      code=$?
+      detail=""
+    fi
+    [ "$code" -eq 0 ] || CAUSE="npx exited $code\${detail:+: $detail}"
+  fi
 fi
 [ "$code" -eq 0 ] || infrastructure_failure
 [ -n "$output" ] && printf '%s\\n' "$output"
@@ -572,6 +687,9 @@ export function installStopHooks(
     }
   }
 
+  // The runner pins this version: leave it a copy to start with `node` instead of npx.
+  cacheRunningCli();
+
   ok(`${(current.get(SCRIPT_REL) ?? null) === null ? "installed" : "updated"} agent hook runner -> ${SCRIPT_REL}`);
   if (agents.includes("claude")) ok("claude: installed SessionStart + Stop hooks -> .claude/settings.json");
   if (agents.includes("cursor")) ok("cursor: installed sessionStart + stop hooks -> .cursor/hooks.json");
@@ -596,14 +714,18 @@ export function installStopHooks(
     );
   }
   info(
-    "\nSessionStart records the exact task base. By default (thin) each Stop requires an accepted deliver stamp for the current change; " +
+    "\nSessionStart records the exact task base. By default (thin) a Stop requires an accepted deliver stamp for the current change; " +
+      "a Stop that finds the worktree exactly as its SessionStart did is not blocked, and the same change is blocked once per session. " +
       "HARNESS_KIT_STOP_MODE=execute makes Stop rerun run-checks + verify itself. Every Stop is recorded as lifecycle evidence.",
   );
   info(
     `Prove it: in a fresh Agent session, deliver a change and finish the turn, then \`${repoHarnessInvocation(repo)} evidence --repo . --json\` ` +
       "must show hookActive: true. No lifecycle record means that client surface did not execute project hooks.",
   );
-  info(`Runner is pinned to @erzhe/harness-kit@${pkg.version}; override with HARNESS_KIT_CMD for local development.`);
+  info(
+    `Runner is pinned to @erzhe/harness-kit@${pkg.version}: it starts the copy cached under ${"${XDG_CACHE_HOME:-~/.cache}"}/harness-kit ` +
+      "(HARNESS_KIT_CACHE_DIR to move it) and falls back to npx; override with HARNESS_KIT_CMD for local development.",
+  );
   if (agents.includes("claude"))
     warn(
       "claude: whether Claude Code runs these hooks in the session that installed them depends on the client. If it does, " +

@@ -774,62 +774,200 @@ test("the shared runner converts infrastructure failures into each client's bloc
   assert.equal(cursor.status, 0);
   assert.match(JSON.parse(cursor.stdout).followup_message, /infrastructure failed/);
 
+  // Each new change is reported once, in the protocol of the client that hits it.
+  writeFileSync(join(dir, "more.txt"), "another change\n");
   const codex = spawnSync("bash", [runner, "codex", "stop"], { cwd: dir, input: "{}", encoding: "utf8", env });
   assert.equal(codex.status, 0);
   assert.equal(JSON.parse(codex.stdout).decision, "block");
-
-  const claudeStart = spawnSync("bash", [runner, "claude", "session-start"], {
-    cwd: dir,
-    input: "{}",
-    encoding: "utf8",
-    env,
-  });
-  assert.equal(claudeStart.status, 2);
-  assert.match(claudeStart.stderr, /infrastructure failed/);
 });
 
-test("without the CLI, the runner never blocks a clean worktree and blocks a dirty one only once", () => {
+// The outage path, as the tests below drive it: the CLI exits non-zero, which
+// is what an unreachable registry looks like to the runner.
+function outageRepo(): { dir: string; run: (agent: string, event: string, payload: Record<string, unknown>) => { status: number | null; stdout: string; stderr: string }; verdict: (agent: string, payload: Record<string, unknown>) => string } {
   const dir = freshRepo();
   assert.equal(installHooksCmd(dir, { stop: true, agents: ["claude", "cursor", "codex"] }), 0);
   git(dir, ["add", "."]);
   git(dir, ["-c", "user.name=Harness Kit Test", "-c", "user.email=harness-kit@example.test", "commit", "-qm", "initial"]);
   const runner = join(dir, ".agents", "hooks", "harness-agent-hook.sh");
-  // An unreachable registry looks the same to the runner: the CLI exits non-zero.
   const env = { ...process.env, HARNESS_KIT_CMD: "false" };
-  const stop = (agent: string, payload: Record<string, unknown>) =>
-    spawnSync("bash", [runner, agent, "stop"], { cwd: dir, input: JSON.stringify(payload), encoding: "utf8", env });
+  const run = (agent: string, event: string, payload: Record<string, unknown>) =>
+    spawnSync("bash", [runner, agent, event], { cwd: dir, input: JSON.stringify(payload), encoding: "utf8", env });
+  // block: the client's blocking protocol; notice: allowed and told; quiet: allowed, nothing in the conversation.
+  const verdict = (agent: string, payload: Record<string, unknown>) => {
+    const stop = run(agent, "stop", payload);
+    assert.equal(stop.status, 0);
+    const body = stop.stdout ? JSON.parse(stop.stdout) : {};
+    if (body.decision === "block" || body.followup_message) {
+      assert.match(body.reason ?? body.followup_message, /infrastructure failed \(HARNESS_KIT_CMD exited 1\)/);
+      return "block";
+    }
+    // Allowed: the host log always gets the cause, the conversation only when there is something to say.
+    assert.match(stop.stderr, /infrastructure failed \(HARNESS_KIT_CMD exited 1\)/);
+    const quiet = /as this session last recorded it/.test(stop.stderr);
+    if (agent === "claude") assert.equal(typeof body.systemMessage === "string", !quiet);
+    else assert.equal(stop.stdout, agent === "cursor" ? "{}\n" : "");
+    return quiet ? "quiet" : "notice";
+  };
+  return { dir, run, verdict };
+}
 
-  // Clean worktree (a read-only `claude -p` query): nothing to judge, so no block.
-  const clean = stop("claude", { session_id: "read-only" });
+test("without the CLI, SessionStart never fails the session", () => {
+  const { dir, run, verdict } = outageRepo();
+  writeFileSync(join(dir, "leftover.txt"), "an earlier session's undelivered change\n");
+  for (const agent of ["claude", "cursor", "codex"]) {
+    const start = run(agent, "session-start", { session_id: "found-dirty", conversation_id: "found-dirty", source: "startup" });
+    assert.equal(start.status, 0, agent);
+    // Claude Code adds SessionStart stdout to the conversation: the cause goes to the host log only.
+    assert.equal(start.stdout, "", agent);
+    assert.match(start.stderr, /infrastructure failed \(HARNESS_KIT_CMD exited 1\)/, agent);
+  }
+  // A conversation that begins now is not asked about the change it found, however many turns it takes.
+  for (const agent of ["claude", "cursor", "codex"]) {
+    assert.equal(verdict(agent, { session_id: "found-dirty", conversation_id: "found-dirty", loop_count: 0 }), "quiet", agent);
+    assert.equal(verdict(agent, { session_id: "found-dirty", conversation_id: "found-dirty", loop_count: 0 }), "quiet", agent);
+  }
+  // Its own edit is reported once.
+  writeFileSync(join(dir, "leftover.txt"), "now edited by this session\n");
+  assert.equal(verdict("claude", { session_id: "found-dirty" }), "block");
+  assert.equal(verdict("claude", { session_id: "found-dirty", stop_hook_active: true }), "notice");
+  assert.equal(verdict("claude", { session_id: "found-dirty" }), "quiet");
+});
+
+test("without the CLI, a change is never taken for found unless the session began with it", () => {
+  // The session edited, then the client compacted, resumed or forked it: the
+  // SessionStart that follows must not record the edit as the state it found.
+  for (const source of ["compact", "resume", "fork", undefined]) {
+    const { dir, run, verdict } = outageRepo();
+    writeFileSync(join(dir, "change.txt"), "the session's own edit\n");
+    assert.equal(run("claude", "session-start", { session_id: "mid-session", ...(source ? { source } : {}) }).status, 0);
+    assert.equal(verdict("claude", { session_id: "mid-session" }), "block", String(source));
+    assert.equal(verdict("claude", { session_id: "mid-session" }), "notice", String(source));
+    assert.equal(verdict("claude", { session_id: "mid-session" }), "quiet", String(source));
+  }
+
+  // The first SessionStart is the one that counts: a later one does not move it.
+  const { dir, run, verdict } = outageRepo();
+  assert.equal(run("claude", "session-start", { session_id: "a", source: "startup" }).status, 0);
+  writeFileSync(join(dir, "change.txt"), "session a's edit\n");
+  assert.equal(run("claude", "session-start", { session_id: "a", source: "clear" }).status, 0);
+  // Another session opens in the same worktree and finds a's edit there.
+  assert.equal(run("claude", "session-start", { session_id: "b", source: "startup" }).status, 0);
+  assert.equal(verdict("claude", { session_id: "b" }), "quiet", "b changed nothing");
+  assert.equal(verdict("claude", { session_id: "a" }), "block", "a's edit is a's to answer for");
+  assert.equal(verdict("claude", { session_id: "b" }), "quiet", "a's block does not speak for b");
+  assert.equal(verdict("claude", { session_id: "a" }), "notice");
+  assert.equal(verdict("claude", { session_id: "a" }), "quiet");
+  // The same id under another client is another session.
+  assert.equal(verdict("codex", { session_id: "a" }), "block");
+  const admin = git(dir, ["rev-parse", "--absolute-git-dir"]);
+  assert.equal(readdirSync(join(admin, "harness-kit", "outage")).length, 3);
+});
+
+test("without the CLI, the runner blocks each change only once and says once that commits went unchecked", () => {
+  const { dir, run, verdict } = outageRepo();
+
+  // Clean worktree, session began clean: nothing to judge, nothing said.
+  assert.equal(run("claude", "session-start", { session_id: "read-only", source: "startup" }).status, 0);
+  const clean = run("claude", "stop", { session_id: "read-only" });
   assert.equal(clean.status, 0);
-  assert.equal(JSON.parse(clean.stdout).decision, undefined);
-  assert.match(JSON.parse(clean.stdout).systemMessage, /Stop allowed WITHOUT a delivery check/);
-  assert.equal(stop("codex", { session_id: "read-only" }).stdout, "");
-  assert.deepEqual(JSON.parse(stop("cursor", { conversation_id: "read-only" }).stdout), {});
+  assert.equal(clean.stdout, "");
+  assert.match(clean.stderr, /infrastructure failed \(HARNESS_KIT_CMD exited 1\).*as this session last recorded it/);
+  assert.deepEqual(JSON.parse(run("cursor", "stop", { conversation_id: "read-only" }).stdout), {});
 
-  // Undelivered change: block once, then honor the client's re-run marker.
+  // It commits: the worktree is clean again, but the commit was never checked. Said once.
+  writeFileSync(join(dir, "committed.txt"), "committed in the session\n");
+  git(dir, ["add", "."]);
+  git(dir, ["-c", "user.name=Harness Kit Test", "-c", "user.email=harness-kit@example.test", "commit", "-qm", "session work"]);
+  const committed = run("claude", "stop", { session_id: "read-only" });
+  assert.equal(JSON.parse(committed.stdout).decision, undefined);
+  assert.match(JSON.parse(committed.stdout).systemMessage, /only commits made in this session can be unverified/);
+  assert.equal(verdict("claude", { session_id: "read-only" }), "quiet");
+
+  // A session whose start the runner did not record cannot be told from that: one notice, then quiet.
+  assert.equal(verdict("claude", { session_id: "unrecorded" }), "notice");
+  assert.equal(verdict("claude", { session_id: "unrecorded" }), "quiet");
+  assert.equal(verdict("codex", { session_id: "unrecorded" }), "notice");
+  assert.equal(verdict("cursor", { conversation_id: "unrecorded", loop_count: 0 }), "notice");
+  assert.equal(verdict("cursor", { conversation_id: "unrecorded", loop_count: 0 }), "quiet");
+
+  // Undelivered change: blocked once, then allowed with the notice, then quiet. The client's re-run marker is not needed.
   writeFileSync(join(dir, "change.txt"), "dirty\n");
-  const blocked = stop("claude", { session_id: "dirty" });
+  const blocked = run("claude", "stop", { session_id: "dirty" });
   assert.equal(JSON.parse(blocked.stdout).decision, "block");
-  assert.match(JSON.parse(blocked.stdout).reason, /blocks a turn only once/);
-  const again = stop("claude", { session_id: "dirty", stop_hook_active: true });
-  assert.equal(again.status, 0);
+  assert.match(JSON.parse(blocked.stdout).reason, /blocks a change only once/);
+  const again = run("claude", "stop", { session_id: "dirty" });
   assert.equal(JSON.parse(again.stdout).decision, undefined);
-  assert.match(again.stderr, /not verified/);
-  assert.equal(JSON.parse(stop("codex", { session_id: "dirty" }).stdout).decision, "block");
-  assert.equal(stop("codex", { session_id: "dirty", stop_hook_active: true }).stdout, "");
-  assert.match(JSON.parse(stop("cursor", { conversation_id: "dirty", loop_count: 0 }).stdout).followup_message, /infrastructure failed/);
-  assert.deepEqual(JSON.parse(stop("cursor", { conversation_id: "dirty", loop_count: 1 }).stdout), {});
+  assert.match(JSON.parse(again.stdout).systemMessage, /say in your reply that the change is not verified/);
+  assert.equal(verdict("claude", { session_id: "dirty", stop_hook_active: true }), "quiet");
+  assert.equal(verdict("claude", { session_id: "dirty" }), "quiet");
+
+  // A new change is reported once more. A re-run the client marks never blocks twice in one turn.
+  writeFileSync(join(dir, "change.txt"), "dirty again\n");
+  assert.equal(verdict("claude", { session_id: "dirty" }), "block");
+  writeFileSync(join(dir, "change.txt"), "and the Agent kept editing\n");
+  assert.equal(verdict("claude", { session_id: "dirty", stop_hook_active: true }), "notice");
+  assert.equal(verdict("claude", { session_id: "dirty" }), "quiet");
+  writeFileSync(join(dir, "second.txt"), "one more\n");
+  assert.equal(verdict("cursor", { conversation_id: "dirty", loop_count: 0 }), "block");
+  assert.equal(verdict("cursor", { conversation_id: "dirty", loop_count: 1 }), "notice");
+  assert.equal(verdict("cursor", { conversation_id: "dirty", loop_count: 0 }), "quiet");
   // A message that merely quotes the marker is not the client's flag.
-  const quoted = stop("claude", { session_id: "dirty", last_assistant_message: 'set \\"stop_hook_active\\": true' });
-  assert.equal(JSON.parse(quoted.stdout).decision, "block");
+  writeFileSync(join(dir, "third.txt"), "and another\n");
+  assert.equal(verdict("claude", { session_id: "dirty", last_assistant_message: 'set \\"stop_hook_active\\": true' }), "block");
+});
+
+test("without the CLI and without a session id, the runner never passes a change in silence", () => {
+  const { dir, run, verdict } = outageRepo();
+  // Nothing to remember by: a clean worktree is noted every time, as before 0.10.0.
+  assert.equal(run("claude", "session-start", { source: "startup" }).status, 0);
+  assert.equal(verdict("claude", {}), "notice");
+  assert.equal(verdict("claude", {}), "notice");
+  // A change is blocked on every turn; the client's re-run marker bounds each turn to one block.
+  writeFileSync(join(dir, "change.txt"), "dirty\n");
+  assert.equal(verdict("claude", {}), "block");
+  assert.equal(verdict("claude", { stop_hook_active: true }), "notice");
+  assert.equal(verdict("claude", {}), "block");
+  assert.equal(verdict("codex", {}), "block");
+  assert.equal(verdict("cursor", { loop_count: 0 }), "block");
+  assert.equal(verdict("cursor", { loop_count: 1 }), "notice");
+  // An id the runner cannot read as plain text (escapes) is no id.
+  assert.equal(verdict("claude", { session_id: 'odd\\"id' }), "block");
+  assert.equal(verdict("claude", { session_id: 'odd\\"id' }), "block");
+});
+
+test("the outage state sees edits behind untracked entries git cannot hash", () => {
+  const { dir, verdict } = outageRepo();
+  // Sorted before the regular file: a dangling link, a nested repository, a directory-like entry.
+  symlinkSync(join(dir, "nowhere"), join(dir, "a-dangling-link"));
+  mkdirSync(join(dir, "b-nested"));
+  execFileSync("git", ["init", "-q"], { cwd: join(dir, "b-nested") });
+  writeFileSync(join(dir, "b-nested", "inner.txt"), "inner\n");
+  writeFileSync(join(dir, "name with spaces.txt"), "spaces\n");
+  writeFileSync(join(dir, "z-regular.txt"), "one\n");
+  const session = { session_id: "awkward-names" };
+  const objectsBefore = git(dir, ["count-objects", "-v"]);
+  assert.equal(verdict("claude", session), "block");
+  assert.equal(verdict("claude", session), "notice");
+  assert.equal(verdict("claude", session), "quiet");
+  // The same worktree gives the same state every time.
+  for (let i = 0; i < 5; i++) assert.equal(verdict("claude", session), "quiet");
+
+  // An edit to a file listed after them is still a change.
+  writeFileSync(join(dir, "z-regular.txt"), "two\n");
+  assert.equal(verdict("claude", session), "block");
+  assert.equal(verdict("claude", session), "notice");
+  writeFileSync(join(dir, "name with spaces.txt"), "spaces, edited\n");
+  assert.equal(verdict("claude", session), "block");
+  // Hashing the worktree leaves the object database alone.
+  assert.equal(git(dir, ["count-objects", "-v"]), objectsBefore);
+  assert.equal(git(dir, ["status", "--porcelain", "--", ".git"]), "");
 });
 
 // A host that starts hooks without the login shell's PATH (Cursor opened from
 // the macOS Dock, a Remote-SSH server started by a non-interactive shell) gives
 // the runner only system tools. The tests rebuild that: a PATH with just the
 // tools the runner uses, and a HOME that decides where Node lives.
-const RUNNER_TOOLS = ["git", "grep", "sed", "tr", "cat", "mktemp", "ls", "sort", "head", "tail", "cut", "tee", "rm", "rmdir", "sh", "sleep"];
+const RUNNER_TOOLS = ["git", "grep", "sed", "tr", "cat", "mktemp", "mkdir", "ls", "sort", "head", "tail", "cut", "tee", "rm", "rmdir", "sh", "sleep"];
 function minimalHostEnv(home: string, extraPath: string[] = []): NodeJS.ProcessEnv {
   const tools = mkdtempSync(join(tmpdir(), "hk-hooks-tools-"));
   for (const tool of RUNNER_TOOLS) {
@@ -938,6 +1076,8 @@ test("the runner tells the Agent why npx failed, not how npm or Node signed off"
     writeFileSync(fixture, stderr);
     fakeNpx(bin, `cat '${fixture}' >&2\nexit 1`);
     for (const agent of ["claude", "cursor"]) {
+      // An outage reports each change once: give every run a change of its own.
+      writeFileSync(join(dir, "change.txt"), `${name} / ${agent}\n`);
       const result = runStop(dir, agent, minimalHostEnv(home, [bin]), { session_id: "dirty", conversation_id: "dirty", loop_count: 0 });
       assert.equal(result.status, 0, `${name} / ${agent}`);
       const body = JSON.parse(result.stdout);
@@ -960,13 +1100,14 @@ test("a cause with quotes and backslashes reaches the Agent as valid JSON", (t) 
   assert.equal(failed.status, 0);
   const reason = JSON.parse(failed.stdout).reason;
   assert.ok(reason.startsWith('harness-kit hook infrastructure failed (npx exited 2: ERR  cannot read "C:\\work\\repo"); run npx'), reason);
-  assert.match(reason, /blocks a turn only once/);
+  assert.match(reason, /blocks a change only once/);
 
   // No Node anywhere the runner looks.
   if (["/opt/homebrew/bin/npx", "/usr/local/bin/npx"].some((path) => existsSync(path))) {
     t.diagnostic("skipped the missing-npx case: this machine has a system npx the runner would find");
     return;
   }
+  writeFileSync(join(dir, "change.txt"), "a change the outage has not reported yet\n");
   const missing = runStop(dir, "cursor", minimalHostEnv(emptyHome), { conversation_id: "dirty", loop_count: 0 });
   assert.equal(missing.status, 0);
   assert.match(JSON.parse(missing.stdout).followup_message, /infrastructure failed \(npx is not on this hook's PATH .*without your shell environment\)/);

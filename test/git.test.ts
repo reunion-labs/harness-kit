@@ -1,11 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
   collectChanges,
+  contentFingerprint,
   GIT_REQUIRES,
   GitDiffError,
   gitVersionProblem,
@@ -227,4 +228,55 @@ test("withoutHostGitConfig drops the system and global git config and keeps ever
   delete hostEnv.GIT_CONFIG_GLOBAL;
   assert.deepEqual(values(hostEnv), ["system", "xdg", "local"]);
   assert.deepEqual(values(withoutHostGitConfig(hostEnv)), ["local"]);
+});
+
+test("the content fingerprint follows the bytes on disk, not the Git layer that holds them", () => {
+  const repo = mkdtempSync(join(tmpdir(), "hk-git-content-"));
+  const git = (...args: string[]) =>
+    execFileSync("git", ["-c", "user.name=Harness Test", "-c", "user.email=harness@example.test", ...args], { cwd: repo, encoding: "utf8" }).trim();
+  git("init", "-q");
+  writeFileSync(join(repo, "kept.txt"), "kept\n");
+  writeFileSync(join(repo, "gone.txt"), "gone\n");
+  git("add", ".");
+  git("commit", "-qm", "base");
+  const base = git("rev-parse", "HEAD");
+  const identity = () => {
+    const changes = collectChanges(repo, base, { mode: "exact" });
+    return { exact: changes.fingerprint, content: contentFingerprint(repo, changes), files: changes.files };
+  };
+
+  writeFileSync(join(repo, "kept.txt"), "kept, edited\n");
+  writeFileSync(join(repo, "new.txt"), "new\n");
+  unlinkSync(join(repo, "gone.txt"));
+  const unstaged = identity();
+  assert.deepEqual(unstaged.files, ["gone.txt", "kept.txt", "new.txt"]);
+
+  // Staged, then committed: the exact fingerprint moves, the content one does not.
+  git("add", "-A");
+  const staged = identity();
+  assert.notEqual(staged.exact, unstaged.exact);
+  assert.equal(staged.content, unstaged.content);
+  git("commit", "-qm", "work");
+  const committed = identity();
+  assert.equal(committed.exact, staged.exact);
+  assert.equal(committed.content, unstaged.content);
+
+  // Any difference on disk is a difference: bytes, mode, a file coming back, a file added.
+  writeFileSync(join(repo, "kept.txt"), "kept, edited again\n");
+  assert.notEqual(identity().content, unstaged.content);
+  writeFileSync(join(repo, "kept.txt"), "kept, edited\n");
+  assert.equal(identity().content, unstaged.content);
+  chmodSync(join(repo, "new.txt"), 0o755);
+  assert.notEqual(identity().content, unstaged.content);
+  chmodSync(join(repo, "new.txt"), 0o644);
+  writeFileSync(join(repo, "gone.txt"), "gone\n");
+  assert.notEqual(identity().content, unstaged.content);
+  unlinkSync(join(repo, "gone.txt"));
+  writeFileSync(join(repo, "other.txt"), "other\n");
+  assert.notEqual(identity().content, unstaged.content);
+  unlinkSync(join(repo, "other.txt"));
+  assert.equal(identity().content, unstaged.content);
+
+  // The same bytes against another base are another change.
+  assert.notEqual(contentFingerprint(repo, { resolvedBase: git("rev-parse", "HEAD"), files: unstaged.files }), unstaged.content);
 });

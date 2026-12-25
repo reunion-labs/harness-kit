@@ -4,6 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import YAML from "yaml";
 import {
   collectChanges,
+  contentFingerprint,
   EMPTY_TREE_BASE,
   gitAdminDir,
   gitRoot,
@@ -228,6 +229,38 @@ export function coveringStampEvidence(repoInput: string, scope: ChangeScope): Va
   if (!stampCoversScope(repoInput, scope)) return null;
   try {
     return readLatestValidationSession(canonicalTarget(repoInput))?.lastEvidence ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The accepted deliver evidence whose change differs from `scope` only in the
+ * Git layer that holds it, or null: the same content, relative to the same
+ * base, was staged or committed after the deliver that verified it. The checks
+ * ran on the files in the worktree and those bytes are unchanged, so the
+ * lifecycle Stop still honors the delivery. `deliver`, `evidence` and `ci`
+ * keep judging by the exact change fingerprint; this is only for the Stop.
+ * A path whose staged content differs from the file on disk is not such a
+ * move: what would be committed is not what the checks ran on.
+ */
+export function movedStampEvidence(repoInput: string, scope: ChangeScope): ValidationEvidence | null {
+  if (scope.changes.files.length === 0) return null;
+  const staged = new Set(scope.changes.entries.filter((entry) => entry.layer === "index").map((entry) => entry.path));
+  if (scope.changes.entries.some((entry) => entry.layer !== "index" && staged.has(entry.path))) return null;
+  try {
+    const repo = canonicalTarget(repoInput);
+    const evidence = readLatestValidationSession(repo)?.lastEvidence;
+    if (!evidence?.contentFingerprint || evidence.verifyPassed !== true || evidence.status === "no-change") return null;
+    const checksPassed =
+      evidence.runChecksStatus !== undefined ? evidence.runChecksStatus !== "not-verified" : evidence.ok && evidence.status !== "not-verified";
+    if (!checksPassed) return null;
+    if ((evidence.resolvedBase ?? null) !== (scope.changes.resolvedBase ?? null)) return null;
+    // The selected checks must still be the ones that ran: a manifest or
+    // planner change after the deliver is not a move between Git layers.
+    const freshness = inspectValidationEvidenceFreshness(repo, evidence);
+    if (freshness.error || freshness.planStale) return null;
+    return contentFingerprint(repo, scope.changes) === evidence.contentFingerprint ? evidence : null;
   } catch {
     return null;
   }

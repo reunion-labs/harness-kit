@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readTaskRecord } from "../delivery";
 import { repoHarnessInvocation } from "../harness-cli";
-import { collectChanges, EMPTY_TREE_BASE, GitDiffError, withoutHostGitConfig, type ChangeSet } from "../git";
+import { collectChanges, contentFingerprint, EMPTY_TREE_BASE, GitDiffError, withoutHostGitConfig, type ChangeSet } from "../git";
 import { loadManifest, validateManifest, type Manifest } from "../manifest";
 import { validationPlanFingerprint, type Gap, type Plan } from "../planner";
 import {
@@ -449,7 +449,11 @@ export function runChecksCmd(repo: string, opts: RunChecksOpts): number {
 
   if (session) {
     try {
-      recordValidationEvidence(repo, session, { ...evidenceOf(report), ...deliveredIn(repo, session, changes) });
+      recordValidationEvidence(repo, session, {
+        ...evidenceOf(report),
+        ...deliveredIn(repo, session, changes),
+        ...(changes.fingerprint && changes.files.length ? { contentFingerprint: contentFingerprint(repo, changes) } : {}),
+      });
     } catch (error) {
       report = { ...report, status: "not-verified", ok: false, errors: [...report.errors, `evidence write failed: ${(error as Error).message}`] };
     }

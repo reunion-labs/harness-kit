@@ -112,15 +112,23 @@ harness-kit deliver --repo .      # 影响面检查 + verify + stamp
 | `needs-work` | 1 | 按输出修复后重跑 |
 | `not-adopted` | 3 | 该目录未接入 harness-kit：不要重跑，按仓库自身规范验收 |
 
-Stop Hook（可选）默认 **thin**：没有匹配的 delivery stamp 就 block，并提示跑 `deliver --repo <被门禁的 target 绝对路径>`——**不再要求新开会话**。会话开始前已 accepted 的 deliver 戳，只要指纹仍覆盖当前改动，SessionStart 之后照样有效。  
+Stop Hook（可选）默认 **thin**：这次对话改了工作区、又没有匹配的 delivery stamp 才 block，并提示跑 `deliver --repo <被门禁的 target 绝对路径>`——**不再要求新开会话**。会话开始前已 accepted 的 deliver 戳，只要指纹仍覆盖当前改动，SessionStart 之后照样有效。  
 `HARNESS_KIT_STOP_MODE=execute` 可恢复 Stop 内直接重跑验收。这个模式只由运行 Agent 的进程环境变量决定，目前没有项目级配置。
 
-Stop 不会无限拦截：
+Stop 只在有新改动要判的时候出现（0.10.0 起）：
+
+- **工作区和会话开始时一样就不拦**：工作区和 SessionStart 时一模一样（包括上一个会话留下的未交付改动）时，Stop 直接放行，不输出任何提示，lifecycle 记为 `unchanged`。这次对话一旦改了文件、暂存或提交，整份改动照常判。别的会话同时在改同一个工作区，或会话中途 `git pull`、切分支，工作区就和开始时不一样了：每变一次，下一次 Stop 拦一次，同一个状态不重复拦。
+- **同一份改动只拦一次**：拦截之后，同一个会话里只要改动指纹没变，下一次 Stop 放行并提示“未验证”（lifecycle `loop-exit`），再往后的 Stop 不再提示。文件再有任何变化，照常再拦。这个记号保留 24 小时。
+- **交付之后再暂存或提交不用重跑**：`deliver` accepted 之后 `git add` 或 `git commit`，只要磁盘上的内容和交付时一样、任务 base 没变，Stop 照样认这次交付；暂存进去的内容和磁盘上的文件不一样（部分暂存）不算，照常拦。`deliver`、`evidence`、`ci` 自己仍按精确指纹判，这条只对 Stop 生效。
+- **压缩和恢复会话**：客户端压缩对话（SessionStart 的 `source` 是 `compact`）时沿用原来的任务 base，会话里已提交的改动留在范围内，已经 accepted 的交付戳也不会因此失效。恢复对话（`resume`）时，上一次 Stop 是正常放行、工作区又干净，才从当前 HEAD 重新起算，这样会话外别人的提交不会算到这次对话头上；其余情况沿用原来的 base。没带 `source` 的重复 SessionStart 按压缩处理。
+- **不再每轮启动 npx**：runner 先用本机缓存的同版本 CLI（`${XDG_CACHE_HOME:-~/.cache}/harness-kit/<版本>/harness-kit.cjs`，可用 `HARNESS_KIT_CACHE_DIR` 换位置，只认绝对路径），直接 `node` 启动；没有缓存才走 `npx`。`install-hooks`、`upgrade` 和任何一次经 npx 跑起来的 hook 都会写这份缓存，所以每个版本在每台机器上最多走一次 npx。缓存跑不起来时退回 npx，那次运行按内容比对后重写。能跑起来但内容不对的缓存（比如把本地构建手工放进去）没有人会发现：发布前在本机试装过的机器，发布后先删掉这个目录。
+
+Stop 也不会无限拦截：
 
 - **宿主没带登录 shell 的 PATH**（从 macOS Dock 打开的 Cursor、由非交互 shell 拉起的 Remote-SSH server）：PATH 里没有 `npx` 时，runner 先 source nvm.sh，再依次找 nvm 已装的最新版本、Volta、fnm、asdf、mise、Homebrew（`/opt/homebrew/bin`、`/usr/local/bin`）。PATH 里已有的 `npx` 优先。
-- **CLI 拿不到**（registry 或 npx 不可用）：runner 用 `npx --prefer-offline` 调用钉住的版本，缓存里有就不访问网络。仍然失败时，提示里写明原因（npx 找不到，或 npx 的退出码加上 npm 的错误码和描述、Node 的第一条 Error 行；npm 末尾的日志路径和 Node 的版本行不算原因），干净工作区（例如只读的 `claude -p` 查询）直接放行并提示；有改动时拦一次，客户端因此重跑的 Stop（`stop_hook_active` / Cursor `loop_count`）放行并标明“未验证”。
+- **CLI 拿不到**（registry 或 npx 不可用）：runner 用 `npx --prefer-offline` 调用钉住的版本，缓存里有就不访问网络。仍然失败时，原因写进宿主日志和拦截提示（npx 找不到，或 npx 的退出码加上 npm 的错误码和描述、Node 的第一条 Error 行；npm 末尾的日志路径和 Node 的版本行不算原因）。这是门禁自己的故障，所以 SessionStart 不报错，每份改动每个会话只拦一次：下一次 Stop 放行并标明“未验证”，之后同一份改动不再拦也不再提示。只有工作区和这个会话记下的状态完全一样时才不出声：客户端说明是新开的对话（`source` 为 `startup` / `clear`）时记下它开始时的状态，所以会话开始时就在的改动不算它的；压缩、恢复、fork 出来的对话，或没说明来源的，不这样记。分不清是谁的改动时提示一次或拦一次，不静默放过：没有会话 id 时每轮都拦（客户端的重跑标记 `stop_hook_active` / Cursor `loop_count` 保证一轮只拦一次）；工作区干净但 runner 不知道会话有没有提交过，提示一次“本会话的提交未验证”。
 - **runner 文件缺失或异常退出**：客户端配置里的外层 Stop 命令先读下 hook 输入再交给 runner，所以兜底同样只拦一次；客户端重跑时放行，并提示改动未验证。
-- **CLI 能跑但 Agent 交付不了**：拦截后，如果客户端重跑的 Stop 面对的改动与上次拦截时一模一样，就放行并记为 lifecycle `loop-exit`，提示 Agent 在回复里说明“未验证”。`loop-exit` 不算门禁证据，Hook 状态显示 DEGRADED。只要文件有变化，就照常再拦。
+- **CLI 能跑但 Agent 交付不了**：拦截后，下一次 Stop 面对的改动与上次拦截时一模一样，就放行并记为 lifecycle `loop-exit`，提示 Agent 在回复里说明“未验证”（不依赖客户端的重跑标记）。`loop-exit` 不算门禁证据，Hook 状态显示 DEGRADED。只要文件有变化，就照常再拦。
 
 每次 Stop 都会记进该会话的 lifecycle 证据（`evidence --json` 的 `lifecycle`：SessionStart 时间、最近一次 Stop 的模式、放行或拦截、原因）。thin 模式放行时，Stop 接受的 deliver 戳会绑定到这个会话，所以默认安装下，一个全新会话只要让改动经过门禁（deliver 拿到 accepted 后结束一轮），`hookActive` 就会变成 `true`，`doctor` 显示 `ACTIVE`，不需要切换到 execute 模式。干净工作区上的 Stop 只证明 hook 被调用，不算门禁证据。判断 Hook 是否生效看 `hookActive` 和 `hookActiveSource`（`lifecycle` 或 `latest-record`）。`evidence` 顶层的 `agent` / `createdAt` 描述最近一份证据：Agent 在自己的 shell 里跑的 deliver 记为该 Agent（`record.kind: "agent-deliver"`，`record.hostSessionId` 是那次对话），人工终端或 CI 跑的记为 `manual`（`manual-deliver`），`createdAt` 是证据写入时间。顶层 `session` 是存放证据的记录 token，每个 worktree 的 deliver 共用一份，跨会话不变。这些都只是归属，不是 Hook 证明；顶层 `hookConfigurationCurrent` 跟随 hook 证明的来源，与 `lifecycle.configurationCurrent` 一致。`lifecycle.hostSessionId` 是客户端自己的会话 id，可以对照具体对话；这一轮的 Stop 还没跑时 `lifecycle.stop` 为空，结束这一轮后才有 Hook 证明。会话结束后再改文件，`lifecycle.evidenceCurrent` 变成 `false`，但 Hook 仍是 ACTIVE：它已经证明执行过，新改动由下一次 Stop 判定。
 
@@ -173,7 +181,7 @@ GitHub Actions 和 GitLab CI 的最小配置见 [`examples/ci/`](examples/ci/)�
 | `harness-kit verify [--json] [--details]` | 门禁：跑不变量 + 契约 + 漂移，给出分类后的下一步；失败非 0 退出 |
 | `harness-kit accept-contract` | 有意变更接口后，记录新的契约指纹为基线 |
 | `harness-kit install-hooks` | 可选装原生 Git hooks；共享 worktree、自定义/全局路径或第三方 hook 时安全拒绝 |
-| `harness-kit install-hooks --stop --agents <client>` | 只给实际使用的客户端装生命周期门禁：会话开始记基线；结束时默认要求当前改动有 accepted deliver 戳（execute 模式改为重跑 `run-checks` + `verify`），每次 Stop 都留 lifecycle 证据 |
+| `harness-kit install-hooks --stop --agents <client>` | 只给实际使用的客户端装生命周期门禁：会话开始记基线；结束时如果这次对话改了工作区，默认要求当前改动有 accepted deliver 戳（execute 模式改为重跑 `run-checks` + `verify`）；没改动的对话不拦，同一份改动只拦一次。每次 Stop 都留 lifecycle 证据 |
 | `harness-kit install-hooks --stop --agents codex --allow-user-dispatcher` | Codex linked-worktree fallback：保留已有用户 Hook，安装一个惰性分发器并只登记当前 worktree |
 | `harness-kit plan-checks` | 只看本次改动会影响哪些模块、该跑什么、还有哪些验证缺口 |
 | `harness-kit run-checks` | 真正执行本次改动对应的检查，并保存可追溯证据 |

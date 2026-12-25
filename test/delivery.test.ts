@@ -5,7 +5,7 @@ import { existsSync, mkdtempSync, mkdirSync, readdirSync, realpathSync, writeFil
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { coveringStampEvidence, resolveChangeScope, startTaskRecord, readTaskRecord } from "../src/delivery";
+import { coveringStampEvidence, movedStampEvidence, resolveChangeScope, startTaskRecord, readTaskRecord } from "../src/delivery";
 import { ciCmd } from "../src/commands/ci";
 import { DELIVER_NOT_ADOPTED_EXIT_CODE, deliverCmd } from "../src/commands/deliver";
 import { syncCmd } from "../src/commands/sync";
@@ -470,4 +470,75 @@ test("deliver shows where its task record came from and warns when it may belong
   ({ json } = withFakeGit({ FAKE_GIT_VERSION: "2.20.1" }, () => captureJson(() => deliverCmd(repo, { json: true }))));
   assert.equal(json.taskWarnings.length, 2, JSON.stringify(json.taskWarnings));
   assert.match(json.taskWarnings[1], /^the task-base ancestry check needs git >= 2\.24 \(for --end-of-options\); found 2\.20\.1\./);
+});
+
+test("movedStampEvidence recognizes the delivered content after it was staged or committed, and nothing else", () => {
+  const repo = fixture();
+  startTaskRecord({ repo });
+  write(repo, "src/core.ts", "export const value = 2;\n");
+  write(repo, "test/core.test.ts", "// covers 2\n");
+  assert.equal(movedStampEvidence(repo, resolveChangeScope(repo)), null, "nothing was delivered yet");
+  assert.equal(captureJson(() => deliverCmd(repo, { json: true })).json.status, "accepted");
+
+  // Unmoved: the exact stamp covers it; the content rule agrees.
+  assert.ok(coveringStampEvidence(repo, resolveChangeScope(repo)));
+  assert.equal(movedStampEvidence(repo, resolveChangeScope(repo))?.status, "verified");
+
+  // Staged, then committed: the exact stamp is stale, the content is what was verified.
+  execFileSync("git", ["add", "."], { cwd: repo });
+  assert.equal(coveringStampEvidence(repo, resolveChangeScope(repo)), null);
+  assert.equal(movedStampEvidence(repo, resolveChangeScope(repo))?.status, "verified");
+  commit(repo, "the delivered work");
+  assert.equal(coveringStampEvidence(repo, resolveChangeScope(repo)), null);
+  assert.equal(movedStampEvidence(repo, resolveChangeScope(repo))?.status, "verified");
+
+  // Other bytes, another base, or other checks are not a move between Git layers.
+  write(repo, "src/core.ts", "export const value = 3;\n");
+  assert.equal(movedStampEvidence(repo, resolveChangeScope(repo)), null);
+  write(repo, "src/core.ts", "export const value = 2;\n");
+  assert.ok(movedStampEvidence(repo, resolveChangeScope(repo)));
+  assert.equal(movedStampEvidence(repo, resolveChangeScope(repo, { base: "HEAD~1" }))?.status, "verified", "the same base, named another way");
+  assert.equal(movedStampEvidence(repo, resolveChangeScope(repo, { base: "HEAD" })), null, "a clean scope has nothing to cover");
+  write(repo, "src/other.ts", "export const other = 1;\n");
+  assert.equal(movedStampEvidence(repo, resolveChangeScope(repo)), null);
+});
+
+test("movedStampEvidence never turns a failed or outdated delivery into an accepted one", () => {
+  const failing = fixture();
+  startTaskRecord({ repo: failing });
+  write(failing, "src/core.ts", "export const value = 2;\n");
+  write(failing, "test/core.test.ts", "// covers 2\n");
+  process.env.HK_TEST_FAIL = "1";
+  try {
+    assert.equal(captureJson(() => deliverCmd(failing, { json: true })).json.status, "needs-work");
+  } finally {
+    delete process.env.HK_TEST_FAIL;
+  }
+  execFileSync("git", ["add", "."], { cwd: failing });
+  assert.equal(movedStampEvidence(failing, resolveChangeScope(failing)), null);
+
+  // Staging other bytes than the delivered file holds: what would be committed was never checked.
+  const partial = fixture();
+  startTaskRecord({ repo: partial });
+  write(partial, "src/core.ts", "export const value = 2;\n");
+  write(partial, "test/core.test.ts", "// covers 2\n");
+  assert.equal(captureJson(() => deliverCmd(partial, { json: true })).json.status, "accepted");
+  write(partial, "src/core.ts", "export const value = 99;\n");
+  execFileSync("git", ["add", "src/core.ts"], { cwd: partial });
+  write(partial, "src/core.ts", "export const value = 2;\n");
+  assert.equal(movedStampEvidence(partial, resolveChangeScope(partial)), null, "the index holds 99, the disk the delivered 2");
+  // Staging the delivered bytes after all is the plain move again.
+  execFileSync("git", ["add", "."], { cwd: partial });
+  assert.ok(movedStampEvidence(partial, resolveChangeScope(partial)));
+
+  // The manifest changed what must run after the delivery: the plan is no longer the one that ran.
+  const replanned = fixture();
+  startTaskRecord({ repo: replanned });
+  write(replanned, "src/core.ts", "export const value = 2;\n");
+  write(replanned, "test/core.test.ts", "// covers 2\n");
+  assert.equal(captureJson(() => deliverCmd(replanned, { json: true })).json.status, "accepted");
+  execFileSync("git", ["add", "."], { cwd: replanned });
+  assert.ok(movedStampEvidence(replanned, resolveChangeScope(replanned)));
+  write(replanned, "src/unowned.ts", "export const unowned = 1;\n");
+  assert.equal(movedStampEvidence(replanned, resolveChangeScope(replanned)), null);
 });

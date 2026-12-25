@@ -195,7 +195,9 @@ test("onboard covers the 0.8.0 rollout fixes", () => {
   assert.match(out, /从 `INDEX\.md` 读起/);
   assert.match(out, /JSON `preconditions`/);
   // Gate behavior without a deliverable session, and the post-upgrade hook refresh.
-  assert.match(out, /记为 lifecycle `loop-exit`。这些放行都\*\*不是\*\*交付证据/);
+  assert.match(out, /同一份改动只拦一次，下一次放行并记为 lifecycle `loop-exit`，之后不再提示。/);
+  assert.match(out, /工作区和会话开始时一样的对话不拦也不提示/);
+  assert.match(out, /这些放行都\*\*不是\*\*交付证据/);
   // 0.8.1 superseded the post-upgrade install-hooks step; only the linked-worktree Codex dispatcher still needs it.
   assert.match(out, /按输出的 `install-hooks \.\.\. --allow-user-dispatcher` 命令另跑/);
   // No-legacy inventory and narrow binds.

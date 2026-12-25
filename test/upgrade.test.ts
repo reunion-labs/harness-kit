@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import YAML from "yaml";
+import { upgradeCmd } from "../src/commands/upgrade";
 import { harnessInvocation, lockedHarnessVersion, repoHarnessInvocation } from "../src/harness-cli";
 import { type Manifest } from "../src/manifest";
 import { renderTargets } from "../src/render";
@@ -402,4 +403,44 @@ validation:
   assert.doesNotMatch(notes, /capabilities\.pinned/, "a fixed base is a base");
   commit(repo, "upgrade");
   assert.equal(upgrade(repo).status, "current");
+});
+
+test("an upgrade that refreshes hooks leaves the refreshed runner a cached copy of the running CLI", () => {
+  const lock = JSON.stringify({
+    schema: "ai-harness/upgrade-state/v1",
+    package: PACKAGE,
+    version: "0.0.1",
+    manifestSpec: "ai-harness/v0",
+    appliedMigrations: ["upgrade-state-v1"],
+  }) + "\n";
+  // What npx runs: the published single file under node_modules.
+  const bundle = join(mkdtempSync(join(tmpdir(), "hk-upgrade-install-")), "node_modules", PACKAGE, "dist", "harness-kit.cjs");
+  mkdirSync(join(bundle, ".."), { recursive: true });
+  writeFileSync(bundle, "// published bundle\n");
+  const cacheIn = (dir: string) => ({ source: bundle, env: { HARNESS_KIT_CACHE_DIR: dir } });
+  const cached = (dir: string) => join(dir, TARGET, "harness-kit.cjs");
+
+  const repo = fixture({ lock });
+  const install = spawnSync(TSX, [CLI, "install-hooks", "--repo", repo, "--stop", "--agents", "claude"], { encoding: "utf8" });
+  assert.equal(install.status, 0, install.stdout);
+  commit(repo, "install lifecycle hooks");
+
+  // --check plans, it never writes: not in the repository, not in the cache.
+  const checkOnly = mkdtempSync(join(tmpdir(), "hk-upgrade-cache-"));
+  assert.equal(upgradeCmd(repo, { check: true, cache: cacheIn(checkOnly) }), 2);
+  assert.equal(existsSync(cached(checkOnly)), false);
+
+  // The runner the upgrade writes pins TARGET; its CLI is in place before the first hook runs.
+  const applied = mkdtempSync(join(tmpdir(), "hk-upgrade-cache-"));
+  upgradeCmd(repo, { cache: cacheIn(applied) });
+  assert.equal(lockedHarnessVersion(repo), TARGET);
+  assert.match(readFileSync(join(repo, ".agents/hooks/harness-agent-hook.sh"), "utf8"), new RegExp(`/${TARGET.replace(/\./g, "\\.")}/harness-kit\\.cjs`));
+  assert.equal(readFileSync(cached(applied), "utf8"), "// published bundle\n");
+
+  // A repository without lifecycle hooks has no runner to serve.
+  const plain = fixture({ lock });
+  const unused = mkdtempSync(join(tmpdir(), "hk-upgrade-cache-"));
+  upgradeCmd(plain, { cache: cacheIn(unused) });
+  assert.equal(lockedHarnessVersion(plain), TARGET);
+  assert.equal(existsSync(cached(unused)), false);
 });

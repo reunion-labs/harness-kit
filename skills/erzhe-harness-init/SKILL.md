@@ -126,7 +126,7 @@ harness-kit verify
 
 作为首次接入收尾、在宣称完成之前，由 agent 完成下面的判断和安装，**不让用户选择项目 Hook 或用户分发器等实现方式**。会话门禁是接入的**最后一个改动**：必须在盲审 pass、接管完成、`verify` 到绿之后再装，绝不在等待异步盲审时安装。Claude Code 可能把新装的项目 Hook 热加载进当前会话，也可能到下一个会话才执行。热加载时当前会话没有 SessionStart，下一次 Stop 就要求整个 worktree 改动都有 accepted 的 deliver 戳；没热加载时当前会话不会留下 lifecycle 记录。两种情况都一样处理：装完立即运行 `harness-kit deliver --repo .` 拿到 accepted，再结束这一轮，`hookActive` 留到下面的全新会话里证明；被拦截时按拦截文案 deliver 即可，这是门禁在工作，不是故障。
 
-门禁不会无限拦截：宿主不带登录 shell 的 PATH（例如从 Dock 打开的 Cursor）时，runner 会自己去 nvm / Volta / fnm / asdf / mise / Homebrew 找 `npx`；还是跑不起来，提示里写明原因。registry / npx 不可用时，干净工作区的 Stop 直接放行，有改动时只拦一次；runner 文件缺失或异常退出时，客户端配置里的外层兜底同样每轮只拦一次，放行时提示未验证；CLI 可用但这个会话交付不了（例如只读的 `claude -p`）时，改动没变就不会连续拦两次，第二次放行并记为 lifecycle `loop-exit`。这些放行都**不是**交付证据：照实告诉用户改动未验证，`loop-exit` 后 hooks 显示 DEGRADED，直到下一次真实交付。
+门禁不会无限拦截：宿主不带登录 shell 的 PATH（例如从 Dock 打开的 Cursor）时，runner 会自己去 nvm / Volta / fnm / asdf / mise / Homebrew 找 `npx`；还是跑不起来，提示里写明原因。registry / npx 不可用时，SessionStart 不报错，Stop 只有在工作区和这个会话记下的状态完全一样时才不出声：有改动时每份改动每个会话只拦一次；工作区干净但 runner 没记下会话开始时的状态（不知道它有没有提交过）时，放行并提示一次“本会话的提交未验证”；runner 文件缺失或异常退出时，客户端配置里的外层兜底同样每轮只拦一次，放行时提示未验证；CLI 可用但这个会话交付不了（例如只读的 `claude -p`）时，同一份改动只拦一次，下一次放行并记为 lifecycle `loop-exit`，之后不再提示。工作区和会话开始时一样的对话不拦也不提示（别的会话同时在改、或中途 `git pull` / 切分支后就不一样了：每变一次拦一次）。runner 平时用本机缓存的同版本 CLI，不再每轮启动 npx。这些放行都**不是**交付证据：照实告诉用户改动未验证，`loop-exit` 后 hooks 显示 DEGRADED，直到下一次真实交付。
 
 1. 只为当前真正使用的客户端安装 SessionStart/Stop hooks，并把 `claude`、`cursor` 或 `codex` 显式传给 `--agents`；不要因为 CLI 支持多个客户端就默认全装。
 2. 运行 `git rev-parse --absolute-git-dir` 和 `git rev-parse --path-format=absolute --git-common-dir`。两个规范化路径相同就是普通 worktree；不同才是真正的 linked worktree。不能只看根目录 `.git` 是否为文件，因为 submodule 也是这种外观。
@@ -148,7 +148,7 @@ Codex 首次信任用户分发器时，agent 先用一句人话说明：“它�
 2. 运行 `harness-kit deliver` 拿到 `accepted`（或者先结束一轮、被 Stop 拦下后再 deliver），然后结束这一轮，让 Stop 再触发一次。
 3. Stop 触发之后（下一轮或会话结束后）运行 `harness-kit evidence --repo . --json`。
 
-默认 thin 模式下，Stop 不自己跑检查，而是要求当前改动有匹配的 accepted deliver 戳；每次 Stop 都会记进该会话的 lifecycle 证据。判定标准：
+默认 thin 模式下，Stop 不自己跑检查，而是在这次对话改了工作区时要求当前改动有匹配的 accepted deliver 戳；每次 Stop 都会记进该会话的 lifecycle 证据。判定标准：
 
 - `lifecycle` 记录了这个新会话的 SessionStart（`sessionStartedAt`）和最近一次 Stop（`lifecycle.stop`）；
 - `hookActive: true`：这次 Stop 依据的门禁证据有效，并且 Hook 配置与 SessionStart 时一致。thin 模式下证据是 Stop 接受的 deliver 戳（`lifecycle.evidenceSource: "deliver-stamp"`）；`HARNESS_KIT_STOP_MODE=execute` 时是 Stop 自己跑的 run-checks + verify（`"run-checks"`）。
