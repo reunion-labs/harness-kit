@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -709,10 +709,28 @@ test("a conversation that changed nothing is never blocked, even over undelivere
   assert.equal(JSON.parse(hook(repo, "claude", "stop", committing).stdout).decision, "block");
 });
 
-function fixtureSession(repo: string, sessionId: string): { session_id: string } {
+function fixtureSession(repo: string, sessionId: string, source?: string): { session_id: string } {
   const payload = { session_id: sessionId };
-  assert.equal(hook(repo, "claude", "session-start", payload).status, 0);
+  assert.equal(hook(repo, "claude", "session-start", source ? { ...payload, source } : payload).status, 0);
   return payload;
+}
+
+function deliver(repo: string): void {
+  const delivered = spawnSync(TSX, [CLI, "deliver", "--repo", repo, "--json"], { cwd: repo, encoding: "utf8" });
+  assert.equal(delivered.status, 0, delivered.stdout);
+  assert.equal(JSON.parse(delivered.stdout).status, "accepted");
+}
+
+function head(repo: string): string {
+  return execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
+}
+
+function stopVerdict(repo: string, payload: Record<string, unknown>): string {
+  const stop = hook(repo, "claude", "stop", payload);
+  assert.equal(stop.status, 0);
+  if (!stop.stdout) return "quiet";
+  const body = JSON.parse(stop.stdout);
+  return body.decision === "block" ? "block" : body.systemMessage ? "notice" : "other";
 }
 
 test("undoing its own edits leaves a conversation with nothing to deliver", () => {
@@ -759,4 +777,226 @@ test("a SessionStart the client repeats for the same session keeps the task base
   // A different session still starts its own task at the current HEAD.
   fixtureSession(repo, "next-task");
   assert.notEqual(readTaskRecord(repo)?.baseSha, base);
+});
+
+test("a SessionStart the client repeats does not hide a delivery that was already accepted", () => {
+  // Committed work: delivered, then the client compacts the conversation.
+  const repo = fixture();
+  const payload = fixtureSession(repo, "delivered-then-compacted", "startup");
+  write(repo, "src/core.ts", "export const value = 2;\n");
+  write(repo, "test/core.test.ts", "// covers 2\n");
+  commit(repo, "work");
+  deliver(repo);
+  assert.equal(stopVerdict(repo, payload), "quiet");
+  fixtureSession(repo, "delivered-then-compacted", "compact");
+  assert.equal(stopVerdict(repo, payload), "quiet", "nothing changed since the accepted delivery");
+  assert.equal(evidenceJson(repo).lifecycle.stop.reason, "stamp");
+  assert.equal(evidenceJson(repo).stamp.status, "accepted");
+
+  // Uncommitted work, and a repeat without a source.
+  const dirty = fixture();
+  const session = fixtureSession(dirty, "delivered-uncommitted");
+  write(dirty, "src/core.ts", "export const value = 2;\n");
+  write(dirty, "test/core.test.ts", "// covers 2\n");
+  deliver(dirty);
+  assert.equal(stopVerdict(dirty, session), "quiet");
+  fixtureSession(dirty, "delivered-uncommitted");
+  assert.equal(stopVerdict(dirty, session), "quiet");
+
+  // Nor does another session's repeated SessionStart take the stamp away from this one.
+  const other = fixtureSession(dirty, "bystander", "startup");
+  fixtureSession(dirty, "bystander", "compact");
+  assert.equal(stopVerdict(dirty, session), "quiet");
+  assert.equal(stopVerdict(dirty, other), "quiet");
+});
+
+test("a resumed session that had settled starts over from the current HEAD; a compacted one keeps its base", () => {
+  const repo = fixture();
+  const upstream = (n: number) => {
+    write(repo, "src/core.ts", `export const value = ${n};\n`);
+    write(repo, "test/core.test.ts", `// covers ${n}\n`);
+    commit(repo, `work ${n}`);
+  };
+
+  // Questions only; then someone else's commits arrive outside the session (git pull), and it is resumed.
+  const asked = fixtureSession(repo, "asked-then-resumed", "startup");
+  assert.equal(stopVerdict(repo, asked), "quiet");
+  upstream(2);
+  fixtureSession(repo, "asked-then-resumed", "resume");
+  assert.equal(readTaskRecord(repo)?.baseSha, head(repo), "the task starts over at the HEAD it resumed on");
+  assert.equal(stopVerdict(repo, asked), "quiet", "those commits are not this conversation's");
+  assert.equal(evidenceJson(repo).lifecycle.stop.reason, "clean");
+  // What it does from here is gated as in any new session.
+  write(repo, "src/core.ts", "export const value = 20;\n");
+  assert.equal(stopVerdict(repo, asked), "block");
+  execFileSync("git", ["checkout", "-q", "--", "src/core.ts"], { cwd: repo });
+
+  // Its own committed, undelivered work: a resume does not let it leave the scope.
+  const own = fixtureSession(repo, "own-work-then-resumed", "startup");
+  const ownBase = readTaskRecord(repo)?.baseSha;
+  upstream(3);
+  assert.equal(stopVerdict(repo, own), "block");
+  fixtureSession(repo, "own-work-then-resumed", "resume");
+  assert.equal(readTaskRecord(repo)?.baseSha, ownBase);
+  assert.equal(stopVerdict(repo, own), "notice", "still undelivered: said once, never passed as clean");
+
+  // A compaction is the middle of the work, however settled the last Stop was.
+  const compacted = fixtureSession(repo, "settled-then-compacted", "startup");
+  assert.equal(stopVerdict(repo, compacted), "quiet");
+  const compactedBase = readTaskRecord(repo)?.baseSha;
+  upstream(4);
+  fixtureSession(repo, "settled-then-compacted", "compact");
+  assert.equal(readTaskRecord(repo)?.baseSha, compactedBase);
+  assert.equal(stopVerdict(repo, compacted), "block");
+
+  // A client that does not say why it repeats SessionStart is treated like a compaction.
+  const unsaid = fixtureSession(repo, "settled-then-repeated");
+  assert.equal(stopVerdict(repo, unsaid), "quiet");
+  const unsaidBase = readTaskRecord(repo)?.baseSha;
+  upstream(5);
+  fixtureSession(repo, "settled-then-repeated");
+  assert.equal(readTaskRecord(repo)?.baseSha, unsaidBase);
+  assert.equal(stopVerdict(repo, unsaid), "block");
+
+  // A resume onto a worktree with changes keeps the base too: they may be its own.
+  const leftover = fixtureSession(repo, "settled-then-resumed-dirty", "startup");
+  assert.equal(stopVerdict(repo, leftover), "quiet");
+  const leftoverBase = readTaskRecord(repo)?.baseSha;
+  write(repo, "src/core.ts", "export const value = 6;\n");
+  fixtureSession(repo, "settled-then-resumed-dirty", "resume");
+  assert.equal(readTaskRecord(repo)?.baseSha, leftoverBase);
+  assert.equal(stopVerdict(repo, leftover), "block");
+});
+
+test("when the change scope cannot be resolved, the guard still tells one change from the next", () => {
+  const repo = fixture();
+  const payload = fixtureSession(repo, "lost-task-base");
+  // The task base commit is amended away and pruned.
+  write(repo, "src/core.ts", "export const value = 2;\n");
+  execFileSync("git", ["add", "."], { cwd: repo });
+  execFileSync("git", ["-c", "user.name=Harness Test", "-c", "user.email=harness@example.test", "commit", "-q", "--amend", "-m", "amended"], { cwd: repo });
+  execFileSync("git", ["reflog", "expire", "--expire=now", "--all"], { cwd: repo });
+  execFileSync("git", ["gc", "-q", "--prune=now"], { cwd: repo });
+
+  write(repo, "src/core.ts", "export const value = 3;\n");
+  const first = hook(repo, "claude", "stop", payload);
+  assert.equal(JSON.parse(first.stdout).decision, "block");
+  assert.match(JSON.parse(first.stdout).reason, /cannot resolve changes/);
+  assert.equal(stopVerdict(repo, payload), "notice");
+  assert.equal(stopVerdict(repo, payload), "quiet");
+
+  // Every further change is a change: blocked once each, never waved through by the old guard.
+  for (const value of [4, 5]) {
+    write(repo, "src/core.ts", `export const value = ${value};\n`);
+    assert.equal(stopVerdict(repo, payload), "block", `value ${value}`);
+    assert.equal(stopVerdict(repo, payload), "notice", `value ${value}`);
+  }
+
+  // Execute mode names the change the same way.
+  const env = { HARNESS_KIT_STOP_MODE: "execute" };
+  const codex = { session_id: "lost-task-base-execute" };
+  write(repo, "src/core.ts", "export const value = 6;\n");
+  assert.equal(JSON.parse(hook(repo, "codex", "stop", codex, env).stdout).decision, "block");
+  assert.equal(hook(repo, "codex", "stop", codex, env).stdout, "");
+  write(repo, "src/core.ts", "export const value = 7;\n");
+  assert.equal(JSON.parse(hook(repo, "codex", "stop", codex, env).stdout).decision, "block");
+});
+
+test("a conversation the hook first sees after it already ran does not get its own changes as the state it found", () => {
+  for (const source of ["compact", "resume", "fork"]) {
+    const repo = fixture();
+    // Its own edit, made before the hook had any record of it (hooks installed
+    // mid-session, an outage at its first SessionStart, or a fork under a new id).
+    write(repo, "src/core.ts", "export const value = 2;\n");
+    const payload = fixtureSession(repo, `first-seen-${source}`, source);
+    assert.equal(stopVerdict(repo, payload), "block", source);
+    assert.equal(stopVerdict(repo, payload), "notice", source);
+    assert.equal(stopVerdict(repo, payload), "quiet", source);
+  }
+
+  // With a clean worktree at that point there is nothing to mistake: questions stay quiet, edits are gated.
+  const clean = fixture();
+  const resumed = fixtureSession(clean, "first-seen-clean", "resume");
+  assert.equal(stopVerdict(clean, resumed), "quiet");
+  write(clean, "src/core.ts", "export const value = 2;\n");
+  assert.equal(stopVerdict(clean, resumed), "block");
+
+  // A conversation that begins now takes what it finds as found.
+  for (const source of ["startup", "clear"]) {
+    const repo = fixture();
+    write(repo, "src/core.ts", "export const value = 2;\n");
+    assert.equal(stopVerdict(repo, fixtureSession(repo, `begins-${source}`, source)), "quiet", source);
+  }
+});
+
+test("a session that makes the repository's first commit still gets a task base", () => {
+  const repo = mkdtempSync(join(tmpdir(), "hk-hook-event-unborn-"));
+  execFileSync("git", ["init", "-q"], { cwd: repo });
+  write(repo, ".agents/manifest.yaml", MANIFEST);
+  write(repo, "src/core.ts", "export const value = 1;\n");
+  write(repo, "test/core.test.ts", "// initial coverage\n");
+  syncCmd(repo, { createEntry: true });
+  const payload = fixtureSession(repo, "first-commit", "startup");
+  assert.equal(readTaskRecord(repo), null, "no commit to start from yet");
+
+  commit(repo, "first commit");
+  fixtureSession(repo, "first-commit", "compact");
+  assert.equal(readTaskRecord(repo)?.baseSha, head(repo));
+
+  write(repo, "src/core.ts", "export const value = 2;\n");
+  write(repo, "test/core.test.ts", "// covers 2\n");
+  commit(repo, "second commit");
+  assert.equal(stopVerdict(repo, payload), "block", "work committed after the first commit is in scope");
+});
+
+test("staging or committing the delivered content does not undo the delivery", () => {
+  const repo = fixture();
+  assert.equal(installHooksCmd(repo, { stop: true, agents: ["claude"] }), 0);
+  commit(repo, "install lifecycle hooks");
+  const payload = fixtureSession(repo, "deliver-then-commit", "startup");
+  write(repo, "src/core.ts", "export const value = 2;\n");
+  write(repo, "test/core.test.ts", "// covers 2\n");
+  write(repo, "src/extra.ts", "export const extra = 1;\n");
+  deliver(repo);
+
+  // git add, then git commit: other Git layers, the same bytes the checks ran on.
+  execFileSync("git", ["add", "."], { cwd: repo });
+  assert.equal(stopVerdict(repo, payload), "quiet", "after git add");
+  assert.equal(evidenceJson(repo).lifecycle.stop.reason, "stamp");
+  commit(repo, "the delivered work");
+  assert.equal(stopVerdict(repo, payload), "quiet", "after git commit");
+  const body = evidenceJson(repo);
+  assert.equal(body.lifecycle.stop.reason, "stamp");
+  assert.equal(body.lifecycle.evidenceSource, "deliver-stamp");
+  assert.equal(body.hookActive, true);
+  // deliver and evidence keep their own, exact rule.
+  assert.equal(body.stamp.status, "stale");
+
+  // Only the same bytes: an edit, a deleted file or a new file is a new change.
+  write(repo, "src/core.ts", "export const value = 3;\n");
+  assert.equal(stopVerdict(repo, payload), "block");
+  write(repo, "src/core.ts", "export const value = 2;\n");
+  assert.equal(stopVerdict(repo, payload), "quiet", "back to the delivered bytes");
+  write(repo, "src/more.ts", "export const more = 1;\n");
+  assert.equal(stopVerdict(repo, payload), "block");
+});
+
+test("a delivery stamp without a content fingerprint is matched exactly, as before 0.10.0", () => {
+  const repo = fixture();
+  const payload = fixtureSession(repo, "old-stamp", "startup");
+  write(repo, "src/core.ts", "export const value = 2;\n");
+  write(repo, "test/core.test.ts", "// covers 2\n");
+  deliver(repo);
+  // Strip the field the way an older CLI would have written the record.
+  const dir = join(execFileSync("git", ["rev-parse", "--absolute-git-dir"], { cwd: repo, encoding: "utf8" }).trim(), "harness-kit", "validation");
+  for (const name of readdirSync(dir)) {
+    const path = join(dir, name);
+    const record = JSON.parse(readFileSync(path, "utf8"));
+    if (!record.lastEvidence?.contentFingerprint) continue;
+    delete record.lastEvidence.contentFingerprint;
+    writeFileSync(path, JSON.stringify(record));
+  }
+  assert.equal(stopVerdict(repo, payload), "quiet", "unmoved, the stamp still covers the change");
+  execFileSync("git", ["add", "."], { cwd: repo });
+  assert.equal(stopVerdict(repo, payload), "block");
 });

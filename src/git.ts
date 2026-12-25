@@ -257,6 +257,27 @@ function fingerprint(repo: string, resolvedBase: string | null, entries: ChangeE
 }
 
 /**
+ * Identity of what a change leaves on disk, whatever Git layer holds it: the
+ * base plus, for every changed path, the file as it is in the worktree now.
+ * Unlike ChangeSet.fingerprint it does not move when the same content is
+ * staged or committed, which is what a delivery that was already accepted on
+ * that content needs to be recognized again.
+ */
+export function contentFingerprint(repoInput: string, changes: Pick<ChangeSet, "resolvedBase" | "files">): string {
+  const target = canonicalPath(repoInput);
+  const hash = createHash("sha256");
+  hash.update("harness-kit/content-fingerprint/v1\0");
+  hash.update(changes.resolvedBase ?? EMPTY_TREE_BASE);
+  for (const path of [...changes.files].sort()) {
+    hash.update("\0");
+    hash.update(path);
+    hash.update("\0");
+    hash.update(digestPath(target, path));
+  }
+  return hash.digest("hex");
+}
+
+/**
  * Collect the complete current change relative to a base: committed, staged,
  * unstaged, and untracked. Git is always invoked with an argument array, never
  * through a shell. Operational failures throw GitDiffError and must fail closed.

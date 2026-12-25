@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { cacheRunningCli } from "../cli-cache";
-import { coveringStampEvidence, resolveChangeScope, startTaskRecord } from "../delivery";
+import { coveringStampEvidence, movedStampEvidence, readTaskRecord, resolveChangeScope, startTaskRecord } from "../delivery";
 import { collectChanges, EMPTY_TREE_BASE, gitRoot } from "../git";
 import { repoHarnessInvocation } from "../harness-cli";
 import { agentHookConfigurationFingerprint, foreignHookConfigurationFingerprint } from "../hook-status";
@@ -8,6 +8,7 @@ import {
   clearStopGuard,
   clearValidationEvidence,
   markLatestVerifyResult,
+  pruneOutageRecords,
   readStopGuard,
   readValidationSession,
   rebindValidationSessionHooks,
@@ -35,7 +36,19 @@ interface HookPayload {
   status?: string;
   stop_hook_active?: boolean;
   loop_count?: number;
+  /** SessionStart only, when the client sends it (Claude Code: startup, resume, clear, compact or fork). */
+  source?: string;
 }
+
+/**
+ * SessionStart sources that continue a conversation which already ran. When the
+ * hook has no record of it (hooks installed mid-session, an outage at its first
+ * SessionStart, or a fork under a new id), changes in the worktree may be the
+ * conversation's own work.
+ */
+const CONTINUED_SOURCES = ["compact", "resume", "fork"];
+/** Stops that left nothing of the session's own unjudged. */
+const SETTLED_STOP_REASONS: StopObservation["reason"][] = ["clean", "stamp", "unchanged"];
 
 const MAX_HOOK_VERIFY_BUDGET_MS = 2 * 60 * 1000;
 
@@ -180,8 +193,6 @@ interface StopContext {
   agent: HookEventOpts["agent"];
   token: string;
   cli: string;
-  /** The client re-runs Stop because the previous one blocked (stop_hook_active / loop_count). */
-  continuing: boolean;
   /** This Stop moved the session onto a refreshed Harness hook configuration. */
   rebound: boolean;
 }
@@ -213,10 +224,6 @@ function rebindRefreshedHooks(ctx: StopContext): boolean {
   } catch {
     return false;
   }
-}
-
-function continuingStop(payload: HookPayload): boolean {
-  return payload.stop_hook_active === true || (typeof payload.loop_count === "number" && payload.loop_count > 0);
 }
 
 function allowStop(ctx: StopContext): number {
@@ -289,11 +296,21 @@ function unchangedSinceSessionStart(ctx: StopContext): string | null {
   }
 }
 
+/**
+ * Identity of the change for the stop guard. When the scope itself cannot be
+ * resolved (the task base commit is gone), the worktree relative to HEAD still
+ * tells one change from the next, so "blocked once" never turns into "any
+ * later change passes". Only when Git cannot answer at all is it a constant.
+ */
 function scopeFingerprint(repo: string, base?: string | null): string {
   try {
     return base ? collectChanges(repo, base, { mode: "exact" }).fingerprint : resolveChangeScope(repo).changes.fingerprint;
   } catch {
-    return "(scope-error)";
+    try {
+      return `(scope-error) ${collectChanges(repo, "HEAD", { mode: "exact" }).fingerprint}`;
+    } catch {
+      return "(scope-error)";
+    }
   }
 }
 
@@ -308,7 +325,7 @@ function thinStop(ctx: StopContext): number {
     scope = resolveChangeScope(repo);
   } catch (error) {
     observe(ctx, { mode: "thin", decision: "block", reason: "scope-error" }, null);
-    return blockStop(ctx, "thin", "(scope-error)", deliverBlockMessage(cli, repo, `cannot resolve changes: ${(error as Error).message}`));
+    return blockStop(ctx, "thin", scopeFingerprint(repo), deliverBlockMessage(cli, repo, `cannot resolve changes: ${(error as Error).message}`));
   }
   const fingerprint = scope.changes.fingerprint;
   if (scope.changes.files.length === 0) {
@@ -320,6 +337,12 @@ function thinStop(ctx: StopContext): number {
   const stamp = coveringStampEvidence(repo, scope);
   if (stamp) {
     observe(ctx, { mode: "thin", decision: "allow", reason: "stamp", fingerprint }, { ...stamp, source: "deliver-stamp" });
+    return allowStop(ctx);
+  }
+  // The delivered content, staged or committed since: same bytes, same verdict.
+  const moved = movedStampEvidence(repo, scope);
+  if (moved) {
+    observe(ctx, { mode: "thin", decision: "allow", reason: "stamp", fingerprint }, { ...moved, source: "deliver-stamp" });
     return allowStop(ctx);
   }
   // Whatever is in the worktree was there before this conversation began.
@@ -464,23 +487,40 @@ export function hookEventCmd(repoInput: string, opts: HookEventOpts): number {
   cacheRunningCli();
 
   if (opts.event === "session-start") {
+    pruneOutageRecords(repo);
     try {
       const initial = collectChanges(repo, "HEAD", { mode: "exact" });
-      // The client fires SessionStart again when it resumes or compacts the
-      // same session; the task base belongs to the first one.
-      const resumed = readValidationSession(repo, validationSessionToken(opts.agent, id)) !== null;
+      const prior = readValidationSession(repo, validationSessionToken(opts.agent, id));
+      const source = typeof payload.source === "string" ? payload.source : "";
+      const dirty = initial.files.length > 0;
+      // The client fires SessionStart again for the same session. A compaction
+      // is the middle of the work: the base and initial state stay the first
+      // ones, so what the session already committed stays in scope. A resume
+      // may come days later, after other people's commits moved HEAD; when the
+      // session had settled (its last Stop was a plain allow) and the worktree
+      // is clean, nothing of its own is pending and it starts over from here.
+      // Anything else, a repeat without a source included, keeps the first
+      // base: one block is better than work silently leaving the scope.
+      const settled = prior?.lastStop?.decision === "allow" && SETTLED_STOP_REASONS.includes(prior.lastStop.reason);
+      const restart = prior !== null && source === "resume" && settled && !dirty;
+      // No record of a conversation that already ran: do not take a worktree
+      // that may hold its own work for the state it found.
+      const unseenPast = prior === null && CONTINUED_SOURCES.includes(source) && dirty;
       startValidationSession({
         repo,
         agent: opts.agent,
         sessionId: id,
         baseSha: initial.head,
-        initialFingerprint: initial.fingerprint,
+        initialFingerprint: unseenPast ? "" : initial.fingerprint,
         initialDirty: initial.files,
         hookConfigFingerprint: agentHookConfigurationFingerprint(repo, opts.agent) ?? undefined,
         hookForeignFingerprint: foreignHookConfigurationFingerprint(repo, opts.agent) ?? undefined,
+        restart,
       });
       // Optimize: auto task base so deliver can cover commits after session start.
-      if (initial.head && !resumed) {
+      // A repeated SessionStart keeps the task base it has, unless the session
+      // starts over or never got one (its first SessionStart had no commit yet).
+      if (initial.head && (prior === null || restart || !readTaskRecord(repo))) {
         try {
           startTaskRecord({
             repo,
@@ -506,7 +546,6 @@ export function hookEventCmd(repoInput: string, opts: HookEventOpts): number {
     agent: opts.agent,
     token: validationSessionToken(opts.agent, id),
     cli: repoHarnessInvocation(repo),
-    continuing: continuingStop(payload),
     rebound: false,
   };
   ctx.rebound = rebindRefreshedHooks(ctx);

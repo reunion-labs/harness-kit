@@ -132,74 +132,119 @@ worktree_clean() {
   [ -z "$changes" ]
 }
 
-# The worktree state the outage path last reported, kept in the Git admin
-# directory: an outage is reported once per change, not once per turn.
+# The session this hook input belongs to, as a file-safe key; fails when the
+# input names none. The host's own JSON, so a text match is enough.
+session_key() {
+  sid=$(printf '%s' "$PAYLOAD" | sed -n 's/.*"session_id"[[:space:]]*:[[:space:]]*"\\([^"\\\\]*\\)".*/\\1/p' | head -n 1)
+  [ -n "$sid" ] || sid=$(printf '%s' "$PAYLOAD" | sed -n 's/.*"conversation_id"[[:space:]]*:[[:space:]]*"\\([^"\\\\]*\\)".*/\\1/p' | head -n 1)
+  [ -n "$sid" ] || return 1
+  printf '%s:%s' "$AGENT" "$sid" | git hash-object --stdin 2>/dev/null
+}
+
+# Where this session's outage record lives, in the Git admin directory. One per
+# session: another session's SessionStart or Stop never answers for this one.
 outage_marker() {
   [ -n "$ROOT" ] || return 1
+  key=$(session_key) || return 1
+  [ -n "$key" ] || return 1
   admin=$(git -C "$ROOT" rev-parse --absolute-git-dir 2>/dev/null) || return 1
-  printf '%s/harness-kit/hook-outage-state\\n' "$admin"
+  printf '%s/harness-kit/outage/%s\\n' "$admin" "$key"
+}
+
+# Untracked paths git can hash: readable regular files. A nested repository or
+# a dangling link would end git hash-object --stdin-paths before the files
+# listed after it.
+hashable() {
+  [ -f "$1" ] && [ -r "$1" ]
 }
 
 # HEAD, the changed paths, and the content behind them (staged, unstaged, and
 # untracked files as blob ids), reduced to one id. Nothing is written to Git.
+# Untracked entries that cannot be hashed are listed by name, first, so the
+# id does not depend on how two output streams interleave.
 worktree_state() {
+  untracked=$(git -C "$ROOT" -c core.quotePath=false ls-files --others --exclude-standard 2>/dev/null)
   {
     git -C "$ROOT" rev-parse HEAD 2>/dev/null
     git -C "$ROOT" status --porcelain --untracked-files=all 2>/dev/null
     git -C "$ROOT" diff --cached --no-ext-diff --binary 2>/dev/null
     git -C "$ROOT" diff --no-ext-diff --binary 2>/dev/null
-    git -C "$ROOT" -c core.quotePath=false ls-files --others --exclude-standard 2>/dev/null | (cd "$ROOT" && git hash-object --stdin-paths 2>/dev/null)
+    [ -z "$untracked" ] || (
+      cd "$ROOT" || exit 0
+      printf '%s\\n' "$untracked" | while IFS= read -r path; do hashable "$path" || printf 'unhashed %s\\n' "$path"; done
+      printf '%s\\n' "$untracked" | while IFS= read -r path; do ! hashable "$path" || printf '%s\\n' "$path"; done | git hash-object --stdin-paths 2>/dev/null
+    )
   } | git hash-object --stdin 2>/dev/null
 }
 
-outage_reported() {
-  marker=$(outage_marker) || return 1
-  state=$(worktree_state)
-  [ -n "$state" ] && [ "$(cat "$marker" 2>/dev/null)" = "$state" ]
-}
-
-remember_outage() {
-  marker=$(outage_marker) || return 0
-  state=$(worktree_state)
-  [ -n "$state" ] || return 0
-  mkdir -p "\${marker%/*}" 2>/dev/null && printf '%s\\n' "$state" >"$marker" 2>/dev/null
+write_outage() {
+  mkdir -p "\${1%/*}" 2>/dev/null && printf '%s\\n' "$2" >"$1" 2>/dev/null
   return 0
 }
 
+# A conversation that begins now, by the client's own word (startup, clear). A
+# compacted, resumed or forked one, or an input that does not say, may already
+# hold changes of its own.
+session_begins() {
+  printf '%s' "$PAYLOAD" | grep -Eq '"source"[[:space:]]*:[[:space:]]*"(startup|clear)"'
+}
+
+allow_quietly() {
+  echo "$1" >&2
+  [ "$AGENT" = "cursor" ] && printf '{}\\n'
+  exit 0
+}
+
+allow_with_notice() {
+  echo "$1" >&2
+  if [ "$AGENT" = "cursor" ]; then
+    printf '{}\\n'
+  elif [ "$AGENT" = "claude" ]; then
+    printf '{"systemMessage":"%s"}\\n' "$(json_text "$1")"
+  fi
+  exit 0
+}
+
 # Without the CLI (registry or npx unreachable) the gate cannot judge the
-# change. That is the gate's outage, not the Agent's: SessionStart never fails
-# for it, a Stop with nothing new to judge (clean worktree, or the state this
-# outage already reported) stays out of the conversation, and a new change is
-# blocked once so the Agent can run deliver from its own shell.
+# change. That is the gate's outage, not the Agent's. SessionStart never fails
+# for it. A Stop is silent only when the worktree is exactly what this session
+# recorded: the state its SessionStart found, or one it already reported. A new
+# change is blocked once, so the Agent can run deliver from its own shell, and
+# passes with a notice the next time. Whenever it is unclear whose change it is
+# (no session id, no record of how the session began), the answer is one notice
+# or one block, never silence.
 infrastructure_failure() {
   message="harness-kit hook infrastructure failed\${CAUSE:+ ($CAUSE)}; run npx -y @erzhe/harness-kit@${pkg.version} deliver manually"
+  marker=$(outage_marker) || marker=""
+  state=""
+  [ -z "$marker" ] || state=$(worktree_state)
+  [ -n "$state" ] || marker=""
   if [ "$EVENT" != "stop" ]; then
-    remember_outage
+    if [ -n "$marker" ] && [ ! -e "$marker" ] && session_begins; then write_outage "$marker" "$state"; fi
     echo "$message" >&2
     exit 0
   fi
+  recorded=""
+  [ -z "$marker" ] || recorded=$(cat "$marker" 2>/dev/null)
+  if [ -n "$marker" ] && [ "$recorded" = "$state" ]; then
+    allow_quietly "$message. Stop allowed WITHOUT a delivery check: the worktree is as this session last recorded it."
+  fi
+  unverified="$message. Stop allowed WITHOUT a delivery check; say in your reply that the change is not verified."
   if worktree_clean; then
-    echo "$message. Stop allowed: the worktree is clean." >&2
-    [ "$AGENT" = "cursor" ] && printf '{}\\n'
-    exit 0
+    # Nothing uncommitted, but commits this session made cannot be seen from here.
+    [ -z "$marker" ] || write_outage "$marker" "$state"
+    allow_with_notice "$message. Stop allowed WITHOUT a delivery check: the worktree is clean, so only commits made in this session can be unverified; say so in your reply if it made any."
   fi
-  if stop_continuing; then
-    remember_outage
-    notice="$message. Stop allowed WITHOUT a delivery check; say in your reply that the change is not verified."
-    echo "$notice" >&2
-    if [ "$AGENT" = "cursor" ]; then
-      printf '{}\\n'
-    elif [ "$AGENT" = "claude" ]; then
-      printf '{"systemMessage":"%s"}\\n' "$(json_text "$notice")"
+  if [ -n "$marker" ]; then
+    if [ "$recorded" = "$state pending" ] || stop_continuing; then
+      write_outage "$marker" "$state"
+      allow_with_notice "$unverified"
     fi
-    exit 0
+    write_outage "$marker" "$state pending"
+  elif stop_continuing; then
+    # No session to remember by: the client's re-run marker bounds the loop.
+    allow_with_notice "$unverified"
   fi
-  if outage_reported; then
-    echo "$message. Stop allowed WITHOUT a delivery check: this change was already reported as not verified." >&2
-    [ "$AGENT" = "cursor" ] && printf '{}\\n'
-    exit 0
-  fi
-  remember_outage
   message="$message. If it cannot run here, stop again and say the change is not verified; this outage blocks a change only once."
   if [ "$AGENT" = "cursor" ]; then
     printf '{"followup_message":"%s"}\\n' "$(json_text "$message")"
@@ -269,7 +314,13 @@ else
   # The pinned CLI, cached by an earlier run of this exact version: no npm
   # start-up and no registry round trip on every turn. A missing or damaged
   # copy falls back to npx, whose run writes the copy again.
-  cached="\${HARNESS_KIT_CACHE_DIR:-\${XDG_CACHE_HOME:-$HOME/.cache}/harness-kit}/${pkg.version}/harness-kit.cjs"
+  # Absolute directories only: a relative one would mean a different place
+  # here than where the CLI wrote the copy.
+  cache_root="\${XDG_CACHE_HOME:-}"
+  case "$cache_root" in /*) ;; *) cache_root="$HOME/.cache" ;; esac
+  cache_dir="\${HARNESS_KIT_CACHE_DIR:-}"
+  case "$cache_dir" in /*) ;; *) cache_dir="$cache_root/harness-kit" ;; esac
+  cached="$cache_dir/${pkg.version}/harness-kit.cjs"
   if [ -s "$cached" ] && command -v node >/dev/null 2>&1; then
     output=$(printf '%s' "$PAYLOAD" | node "$cached" hook-event --repo "$ROOT" --agent "$AGENT" --event "$EVENT")
     code=$?
@@ -663,8 +714,8 @@ export function installStopHooks(
     );
   }
   info(
-    "\nSessionStart records the exact task base. By default (thin) a Stop requires an accepted deliver stamp once the conversation " +
-      "has changed the worktree; a conversation that changed nothing is never blocked, and the same change is blocked once per session. " +
+    "\nSessionStart records the exact task base. By default (thin) a Stop requires an accepted deliver stamp for the current change; " +
+      "a Stop that finds the worktree exactly as its SessionStart did is not blocked, and the same change is blocked once per session. " +
       "HARNESS_KIT_STOP_MODE=execute makes Stop rerun run-checks + verify itself. Every Stop is recorded as lifecycle evidence.",
   );
   info(

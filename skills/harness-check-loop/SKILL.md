@@ -54,7 +54,7 @@ harness-kit deliver --repo .
 
 ## 与 Hook 的关系
 
-- **Stop Hook 默认 thin**：这次对话改了工作区、又没有匹配 stamp 才 block，并提示跑 `deliver`（不要求新开会话）；没改文件的对话不拦也不提示，同一份改动一个会话只拦一次。每次 Stop 都记进该会话的 lifecycle 证据；放行时绑定它接受的 deliver 戳，所以 `evidence --json` 的 `hookActive` / `lifecycle` 能证明门禁真的执行过
+- **Stop Hook 默认 thin**：这次对话改了工作区、又没有匹配 stamp 才 block，并提示跑 `deliver`（不要求新开会话）；工作区和会话开始时一样的对话不拦也不提示，同一份改动一个会话只拦一次；`deliver` accepted 之后只是 `git add` / `git commit`、内容没变，不用重跑。每次 Stop 都记进该会话的 lifecycle 证据；放行时绑定它接受的 deliver 戳，所以 `evidence --json` 的 `hookActive` / `lifecycle` 能证明门禁真的执行过
 - `HARNESS_KIT_STOP_MODE=execute` 时 Stop 内直接重跑验收（兼容旧行为）
 - **没装 Hook 也能闭环**：靠 AGENTS 协议 + deliver。合码前的门禁是 MR / PR 上的 `harness-kit ci`：它在 CI 里按同样的规则重新判一遍，不读本地戳和 waiver，所以本地靠 waiver 放过的缺口在 CI 里仍会失败
 - 不要把 `hookActive` 当成交付成功标准：交付看 deliver 的 `accepted`，`hookActive` 只说明 Hook 门禁在这个会话里生效过。`evidence` 顶层的 `agent` 写谁跑了最近一次 deliver：在 Agent 自己的 shell 里跑的是该 Agent（`record.kind: agent-deliver`，`record.hostSessionId` 是那次对话），人工或 CI 跑的是 `manual`；`createdAt` 是这份证据的写入时间，顶层 `session` 是每个 worktree 共用的 deliver 记录 token。Hook 是否生效看 `hookActive` 和 `hookActiveSource`

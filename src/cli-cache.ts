@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { copyFileSync, lstatSync, mkdirSync, realpathSync, renameSync, statSync, unlinkSync } from "node:fs";
+import { copyFileSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import pkg from "../package.json";
 
 /** File name of the published single-file CLI (package.json `bin`). */
@@ -10,13 +10,15 @@ const BUNDLE_NAME = "harness-kit.cjs";
 /**
  * Where the lifecycle Hook runner looks for the pinned CLI before it falls back
  * to npx. The runner script computes the same path in shell: keep both in step
- * (HARNESS_KIT_CACHE_DIR, then XDG_CACHE_HOME, then ~/.cache).
+ * (HARNESS_KIT_CACHE_DIR, then XDG_CACHE_HOME, then ~/.cache). Only absolute
+ * directories count: the CLI and the runner resolve a relative one against
+ * different working directories and would never meet.
  */
 export function hookCliCacheDir(env: NodeJS.ProcessEnv = process.env): string {
-  const override = env.HARNESS_KIT_CACHE_DIR?.trim();
-  if (override) return override;
-  const xdg = env.XDG_CACHE_HOME?.trim();
-  return join(xdg || join(env.HOME?.trim() || homedir(), ".cache"), "harness-kit");
+  const override = env.HARNESS_KIT_CACHE_DIR;
+  if (override && isAbsolute(override)) return override;
+  const xdg = env.XDG_CACHE_HOME;
+  return join(xdg && isAbsolute(xdg) ? xdg : join(env.HOME || homedir(), ".cache"), "harness-kit");
 }
 
 export function hookCliCachePath(version: string = pkg.version, env: NodeJS.ProcessEnv = process.env): string {
@@ -52,8 +54,10 @@ export function cacheRunningCli(opts: CacheRunningCliOptions = {}): CliCacheResu
     if (!sourceStat.isFile() || sourceStat.size === 0) return "skipped";
     const target = hookCliCachePath(opts.version ?? pkg.version, env);
     try {
+      // Byte for byte, not by size: a damaged copy of the right length would
+      // otherwise fail every hook once and never be repaired.
       const targetStat = lstatSync(target);
-      if (targetStat.isFile() && targetStat.size === sourceStat.size) return "present";
+      if (targetStat.isFile() && targetStat.size === sourceStat.size && readFileSync(target).equals(readFileSync(source))) return "present";
     } catch {
       // Not cached yet.
     }

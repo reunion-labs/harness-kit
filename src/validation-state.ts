@@ -37,6 +37,12 @@ export interface ValidationEvidence {
   requestedBase: string;
   resolvedBase: string | null;
   fingerprint: string;
+  /**
+   * What the change left on disk when it was verified (see contentFingerprint
+   * in git.ts). Lets a Stop recognize the same content after it was staged or
+   * committed, which moves `fingerprint`. Absent before 0.10.0.
+   */
+  contentFingerprint?: string;
   profile?: string | null;
   planFingerprint?: string;
   changed: string[];
@@ -85,6 +91,12 @@ export interface ValidationSession {
   sessionId: string;
   repoRoot: string;
   baseSha: string | null;
+  /**
+   * Fingerprint of the worktree when the session began, relative to baseSha.
+   * Empty when the hook first saw the session after it had already run
+   * (compacted, resumed or forked) with changes in the worktree: those may be
+   * the session's own, so there is no initial state to compare against.
+   */
   initialFingerprint: string;
   initialDirty: string[];
   /** Exact project-local runner and client config that produced this lifecycle session. */
@@ -202,19 +214,29 @@ export function startValidationSession(args: {
   initialDirty: string[];
   hookConfigFingerprint?: string;
   hookForeignFingerprint?: string;
+  /**
+   * The client repeated SessionStart for a session that had settled: take the
+   * base and initial state from this call instead of keeping the first ones.
+   */
+  restart?: boolean;
 }): ValidationSession {
   const repo = gitRoot(args.repo);
   const token = validationSessionToken(args.agent, args.sessionId);
   const existing = readValidationSession(repo, token);
   if (existing) {
-    const resumed = {
+    const resumed: ValidationSession = {
       ...existing,
+      ...(args.restart ? { baseSha: args.baseSha, initialFingerprint: args.initialFingerprint, initialDirty: args.initialDirty } : {}),
       hookConfigFingerprint: args.hookConfigFingerprint,
       hookForeignFingerprint: args.hookForeignFingerprint,
       lastEvidence: undefined,
       lastStop: undefined,
+      updatedAt: new Date().toISOString(),
     };
-    writeValidationSession(repo, resumed);
+    // Only the session file, as for a new session below: the latest pointer
+    // names the record deliver stamps are read from, and a repeated
+    // SessionStart must not hide a stamp that still covers the change.
+    writePrivateJson(sessionPath(repo, token), resumed);
     pruneValidationState(repo);
     return resumed;
   }
@@ -340,6 +362,24 @@ export function recordStopObservation(
   else if (evidence) next.lastEvidence = evidence;
   writePrivateJson(sessionPath(repo, token), next);
   return true;
+}
+
+/**
+ * The runner keeps one small record per session under `harness-kit/outage/`
+ * while the CLI cannot run (see infrastructure_failure in the runner script).
+ * Shell cannot age them out portably, so the CLI does once it runs again.
+ */
+export function pruneOutageRecords(repoInput: string): void {
+  try {
+    const dir = join(gitAdminDir(gitRoot(repoInput)), "harness-kit", "outage");
+    const now = Date.now();
+    for (const name of readdirSync(dir)) {
+      const path = join(dir, name);
+      if (now - statSync(path).mtimeMs > MAX_AGE_MS) unlinkSync(path);
+    }
+  } catch {
+    // No records, or an unreadable directory: nothing to clean.
+  }
 }
 
 const STOP_GUARD_RX = /^stop-guard-([a-f0-9]{64})\.json$/;

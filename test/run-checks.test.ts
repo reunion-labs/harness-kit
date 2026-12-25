@@ -520,3 +520,27 @@ test("checkEnvironment can drop the host's git config and still replaces outer c
     }
   }
 });
+
+test("recorded evidence carries the content fingerprint of the change it verified", () => {
+  const repo = freshRepo({
+    ".agents/manifest.yaml": MANIFEST,
+    "src/api/users.ts": "export const x = 1;\n",
+    "test/api/users.test.ts": "// covers x\n",
+  });
+  assert.equal(runJson(repo).code, 0);
+  const first = readLatestValidationSession(repo)?.lastEvidence;
+  assert.match(first?.contentFingerprint ?? "", /^[a-f0-9]{64}$/);
+  assert.notEqual(first?.contentFingerprint, first?.fingerprint);
+
+  // Staging moves the exact fingerprint and leaves the content one alone.
+  execSync("git add .", { cwd: repo });
+  assert.equal(runJson(repo).code, 0);
+  const staged = readLatestValidationSession(repo)?.lastEvidence;
+  assert.notEqual(staged?.fingerprint, first?.fingerprint);
+  assert.equal(staged?.contentFingerprint, first?.contentFingerprint);
+
+  // Other bytes, another content fingerprint.
+  writeFileSync(join(repo, "src/api/users.ts"), "export const x = 2;\n");
+  assert.equal(runJson(repo).code, 0);
+  assert.notEqual(readLatestValidationSession(repo)?.lastEvidence?.contentFingerprint, first?.contentFingerprint);
+});

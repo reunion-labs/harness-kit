@@ -24,6 +24,9 @@ test("the Hook CLI cache follows HARNESS_KIT_CACHE_DIR, then XDG_CACHE_HOME, the
   assert.equal(hookCliCacheDir({ XDG_CACHE_HOME: "/xdg", HOME: "/home/u" }), join("/xdg", "harness-kit"));
   assert.equal(hookCliCacheDir({ HOME: "/home/u" }), join("/home/u", ".cache", "harness-kit"));
   assert.equal(hookCliCachePath("1.2.3", { HARNESS_KIT_CACHE_DIR: "/c/hk" }), join("/c/hk", "1.2.3", "harness-kit.cjs"));
+  // A relative directory means one place to the CLI and another to the runner: ignored, like an unset one.
+  assert.equal(hookCliCacheDir({ HARNESS_KIT_CACHE_DIR: "cache/hk", XDG_CACHE_HOME: "/xdg", HOME: "/home/u" }), join("/xdg", "harness-kit"));
+  assert.equal(hookCliCacheDir({ HARNESS_KIT_CACHE_DIR: "./hk", XDG_CACHE_HOME: "xdg", HOME: "/home/u" }), join("/home/u", ".cache", "harness-kit"));
 });
 
 test("an installed CLI caches itself once; a source checkout or local build never does", () => {
@@ -45,8 +48,11 @@ test("an installed CLI caches itself once; a source checkout or local build neve
   assert.equal(cacheRunningCli({ source: target, version: "9.9.9", env }), "skipped");
   assert.deepEqual(readdirSync(dirname(target)), ["harness-kit.cjs"], "no temp files left behind");
 
-  // A damaged copy (another size) is rewritten.
+  // A damaged copy is rewritten, whether its size changed or not.
   writeFileSync(target, "truncated");
+  assert.equal(cacheRunningCli({ source: bin, version: "9.9.9", env }), "cached");
+  assert.equal(readFileSync(target, "utf8"), "// published bundle\n");
+  writeFileSync(target, "// PUBLISHED BUNDLE\n");
   assert.equal(cacheRunningCli({ source: bin, version: "9.9.9", env }), "cached");
   assert.equal(readFileSync(target, "utf8"), "// published bundle\n");
 
@@ -159,6 +165,25 @@ test("a damaged cached CLI does not break the hook: the runner falls back to npx
   // An empty file is not a copy at all.
   writeFileSync(cached, "");
   assert.deepEqual(JSON.parse(runHook(dir, "stop", env).stdout), { from: "npx" });
+});
+
+test("the runner ignores a relative cache directory, as the CLI does", () => {
+  const dir = hookedRepo();
+  // Where a relative HARNESS_KIT_CACHE_DIR would point from the runner's working directory.
+  const inRepo = join(dir, "relative-cache", pkg.version, "harness-kit.cjs");
+  mkdirSync(dirname(inRepo), { recursive: true });
+  writeFileSync(inRepo, `process.stdout.write('{"from":"relative"}\\n');\n`);
+  const env = hostEnv({ HARNESS_KIT_CACHE_DIR: "relative-cache" });
+  assert.deepEqual(JSON.parse(runHook(dir, "stop", env).stdout), { from: "npx" });
+
+  // The default location takes over, so the CLI and the runner still meet there.
+  const home = env.HOME as string;
+  const homeCopy = hookCliCachePath(pkg.version, { HARNESS_KIT_CACHE_DIR: "relative-cache", HOME: home });
+  assert.equal(homeCopy, join(home, ".cache", "harness-kit", pkg.version, "harness-kit.cjs"));
+  mkdirSync(dirname(homeCopy), { recursive: true });
+  writeFileSync(homeCopy, `require("node:fs").readFileSync(0);process.stdout.write('{"from":"home-cache"}\\n');\n`);
+  assert.deepEqual(JSON.parse(runHook(dir, "stop", env).stdout), { from: "home-cache" });
+  assert.deepEqual(JSON.parse(runHook(dir, "stop", { ...env, XDG_CACHE_HOME: "relative-xdg" }).stdout), { from: "home-cache" });
 });
 
 test("HARNESS_KIT_CMD still overrides the cached CLI", () => {

@@ -13,6 +13,7 @@ import {
   clearStopGuard,
   manualValidationSession,
   markLatestVerifyResult,
+  pruneOutageRecords,
   readLatestValidationSession,
   readStopGuard,
   readValidationSession,
@@ -294,4 +295,46 @@ test("the stop guard remembers the last blocked change and whether the session w
   clearStopGuard(repo, token);
   assert.equal(existsSync(path), false);
   assert.equal(readStopGuard(repo, token), null);
+});
+
+test("a repeated SessionStart writes only its own record, and starts the session over only when asked", () => {
+  const repo = mkdtempSync(join(tmpdir(), "hk-session-repeat-"));
+  execFileSync("git", ["init", "-q"], { cwd: repo });
+  // The record deliver stamps are read from.
+  const manual = manualValidationSession(repo, null, "delivered-fingerprint");
+  const start = (extra: { initialFingerprint: string; initialDirty: string[]; restart?: boolean }) =>
+    startValidationSession({ repo, agent: "claude", sessionId: "repeated", baseSha: null, ...extra });
+
+  const first = start({ initialFingerprint: "one", initialDirty: [] });
+  assert.equal(readLatestValidationSession(repo)?.token, manual.token);
+
+  // Compaction: the first base and initial state stay, and the pointer is left alone.
+  const again = start({ initialFingerprint: "two", initialDirty: ["src/a.ts"] });
+  assert.equal(again.token, first.token);
+  assert.equal(again.initialFingerprint, "one");
+  assert.deepEqual(again.initialDirty, []);
+  assert.equal(readValidationSession(repo, first.token)?.initialFingerprint, "one");
+  assert.equal(readLatestValidationSession(repo)?.token, manual.token, "a repeat must not hide the delivery stamp");
+
+  // A settled session that is resumed starts over from what it finds.
+  const restarted = start({ initialFingerprint: "three", initialDirty: ["src/b.ts"], restart: true });
+  assert.equal(restarted.initialFingerprint, "three");
+  assert.deepEqual(readValidationSession(repo, first.token)?.initialDirty, ["src/b.ts"]);
+  assert.equal(readValidationSession(repo, first.token)?.createdAt, first.createdAt);
+  assert.equal(readLatestValidationSession(repo)?.token, manual.token);
+});
+
+test("outage records the runner left behind are aged out once the CLI runs again", () => {
+  const repo = mkdtempSync(join(tmpdir(), "hk-outage-prune-"));
+  execFileSync("git", ["init", "-q"], { cwd: repo });
+  pruneOutageRecords(repo); // nothing there yet: not an error
+  const dir = join(gitAdminDir(repo), "harness-kit", "outage");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "recent"), "state\n");
+  writeFileSync(join(dir, "stale"), "state pending\n");
+  const old = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+  utimesSync(join(dir, "stale"), old, old);
+  pruneOutageRecords(repo);
+  assert.equal(existsSync(join(dir, "recent")), true);
+  assert.equal(existsSync(join(dir, "stale")), false);
 });
