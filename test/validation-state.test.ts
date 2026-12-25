@@ -10,12 +10,16 @@ import { runChecksCmd } from "../src/commands/run-checks";
 import { syncCmd } from "../src/commands/sync";
 import { verifyCmd } from "../src/commands/verify";
 import {
+  clearStopGuard,
   manualValidationSession,
   markLatestVerifyResult,
   readLatestValidationSession,
+  readStopGuard,
   readValidationSession,
   recordValidationEvidence,
   startValidationSession,
+  validationSessionToken,
+  writeStopGuard,
 } from "../src/validation-state";
 
 test("validation sessions live in private Git-admin state, not the worktree", () => {
@@ -257,4 +261,37 @@ test("evidence NEXT actions are runnable without a global harness-kit install", 
     "npx -y @erzhe/harness-kit@1.2.3 deliver --repo .",
     "npx -y @erzhe/harness-kit@1.2.3 evidence --repo . --json",
   ]);
+});
+
+test("the stop guard remembers the last blocked change and whether the session was already told", () => {
+  const repo = mkdtempSync(join(tmpdir(), "hk-stop-guard-"));
+  execFileSync("git", ["init", "-q"], { cwd: repo });
+  const token = validationSessionToken("claude", "guarded");
+  const other = validationSessionToken("claude", "another-session");
+  assert.equal(readStopGuard(repo, token), null);
+
+  writeStopGuard(repo, token, "fp-1");
+  assert.deepEqual(readStopGuard(repo, token), { fingerprint: "fp-1", notified: false });
+  writeStopGuard(repo, token, "fp-1", true);
+  assert.deepEqual(readStopGuard(repo, token), { fingerprint: "fp-1", notified: true });
+  // A new block starts over: the next change gets its own notice.
+  writeStopGuard(repo, token, "fp-2");
+  assert.deepEqual(readStopGuard(repo, token), { fingerprint: "fp-2", notified: false });
+  assert.equal(readStopGuard(repo, other), null, "guards are per client session");
+
+  // A guard written by 0.9.x has no notified field.
+  const path = join(gitAdminDir(repo), "harness-kit", "validation", `stop-guard-${token}.json`);
+  writeFileSync(path, JSON.stringify({ fingerprint: "fp-old", at: new Date().toISOString() }));
+  assert.deepEqual(readStopGuard(repo, token), { fingerprint: "fp-old", notified: false });
+
+  // After a day the change is news again.
+  const old = new Date(Date.now() - 25 * 60 * 60 * 1000);
+  utimesSync(path, old, old);
+  assert.equal(readStopGuard(repo, token), null);
+
+  writeStopGuard(repo, token, "fp-3", true);
+  assert.equal(statSync(path).mode & 0o777, 0o600);
+  clearStopGuard(repo, token);
+  assert.equal(existsSync(path), false);
+  assert.equal(readStopGuard(repo, token), null);
 });

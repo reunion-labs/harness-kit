@@ -1,5 +1,6 @@
 import { format } from "node:util";
 import pkg from "../../package.json";
+import { cacheRunningCli, type CacheRunningCliOptions } from "../cli-cache";
 import { harnessInvocation } from "../harness-cli";
 import { doctorCmd } from "./doctor";
 import { verifyCmd } from "./verify";
@@ -9,6 +10,8 @@ import { err, info, ok, warn } from "../util";
 export interface UpgradeCmdOptions {
   check?: boolean;
   json?: boolean;
+  /** Test seam: which running CLI to cache for the hook runner, and where. */
+  cache?: CacheRunningCliOptions;
 }
 
 interface CapturedOutput {
@@ -115,6 +118,8 @@ export function upgradeCmd(repo: string, options: UpgradeCmdOptions = {}): numbe
     targetVersion: pkg.version,
     check: options.check,
   });
+  // The refreshed runner pins this version: leave it a copy to start with `node`.
+  if (!options.check && report.hooks && report.status !== "blocked") cacheRunningCli(options.cache);
   if (options.json) {
     let code = report.status === "blocked" ? 1 : report.status === "upgrade-available" ? 2 : 0;
     if (!options.check && (report.status === "upgraded" || report.status === "current"))

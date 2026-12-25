@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { installHooksCmd } from "../src/commands/install-hooks";
 import { syncCmd } from "../src/commands/sync";
 import { inspectAgentHookStatus } from "../src/hook-status";
+import { readTaskRecord } from "../src/delivery";
 import { manualValidationSession, recordValidationEvidence, startValidationSession } from "../src/validation-state";
 
 const CLI = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
@@ -475,7 +476,7 @@ contracts:
   assert.match(response.reason, /timed out|budget exhausted/);
 });
 
-test("a Stop the client re-runs right after a block, with nothing changed, exits the loop unverified", () => {
+test("a change is blocked once per session: the next Stop passes unverified with a notice, later ones stay quiet", () => {
   const repo = fixture();
   assert.equal(installHooksCmd(repo, { stop: true, agents: ["claude"] }), 0);
   commit(repo, "install lifecycle hooks");
@@ -486,7 +487,7 @@ test("a Stop the client re-runs right after a block, with nothing changed, exits
 
   const first = hook(repo, "claude", "stop", payload);
   assert.equal(JSON.parse(first.stdout).decision, "block");
-  assert.match(JSON.parse(first.stdout).reason, /not blocked twice in a row/);
+  assert.match(JSON.parse(first.stdout).reason, /blocked only once per session/);
 
   // Progress (any change) is still gated.
   write(repo, "test/core.test.ts", "// covers 2, again\n");
@@ -507,7 +508,19 @@ test("a Stop the client re-runs right after a block, with nothing changed, exits
   assert.equal(status.state, "degraded");
   assert.ok(status.issues.some((issue) => /ended without verified delivery \(loop-exit/.test(issue)), status.issues.join("; "));
 
-  // The next turn starts gated again.
+  // Later turns on that same change (questions, reading code) are not stopped
+  // again and get no second notice; the evidence still says it is unverified.
+  for (const later of [payload, { ...payload, stop_hook_active: true }]) {
+    const quiet = hook(repo, "claude", "stop", later);
+    assert.equal(quiet.status, 0);
+    assert.equal(quiet.stdout, "");
+    assert.equal(quiet.stderr, "");
+  }
+  assert.equal(evidenceJson(repo).lifecycle.stop.reason, "loop-exit");
+  assert.equal(evidenceJson(repo).hookActive, false);
+
+  // Any further change is gated again.
+  write(repo, "src/core.ts", "export const value = 3;\n");
   assert.equal(JSON.parse(hook(repo, "claude", "stop", payload).stdout).decision, "block");
 });
 
@@ -516,10 +529,12 @@ test("the loop exit also covers a Stop without SessionStart and Cursor's loop_co
   write(repo, "src/core.ts", "export const value = 2;\n");
   const payload = { session_id: "mid-session-install" };
   assert.equal(JSON.parse(hook(repo, "claude", "stop", payload).stdout).decision, "block");
-  // Not continuing: a fresh turn on the same change is blocked again.
-  assert.equal(JSON.parse(hook(repo, "claude", "stop", payload).stdout).decision, "block");
-  const exited = hook(repo, "claude", "stop", { ...payload, stop_hook_active: true });
+  // The exit does not depend on the client's re-run marker: a fresh turn on the
+  // same change (the user interrupted, or the client sends no marker) is not blocked again.
+  const exited = hook(repo, "claude", "stop", payload);
+  assert.equal(JSON.parse(exited.stdout).decision, undefined);
   assert.match(JSON.parse(exited.stdout).systemMessage, /WITHOUT verified delivery/);
+  assert.equal(hook(repo, "claude", "stop", { ...payload, stop_hook_active: true }).stdout, "");
 
   const cursor = { conversation_id: "cursor-loop" };
   assert.match(JSON.parse(hook(repo, "cursor", "stop", { ...cursor, loop_count: 0 }).stdout).followup_message, /deliver/);
@@ -647,4 +662,101 @@ test("a deliver the Agent ran from its own shell names the session whose task re
   );
   text = spawnSync(TSX, [CLI, "evidence", "--repo", repo], { cwd: repo, encoding: "utf8" }).stdout;
   assert.match(text, /stamp source: deliver\/manual — this record is not hook proof/);
+});
+
+test("a conversation that changed nothing is never blocked, even over undelivered changes it found", () => {
+  const repo = fixture();
+  assert.equal(installHooksCmd(repo, { stop: true, agents: ["claude", "cursor"] }), 0);
+  commit(repo, "install lifecycle hooks");
+  // An earlier session left an undelivered change behind.
+  write(repo, "src/core.ts", "export const value = 2;\n");
+  write(repo, "notes.txt", "untracked scratch\n");
+
+  const payload = { session_id: "questions-only" };
+  assert.equal(hook(repo, "claude", "session-start", payload).status, 0);
+  for (let turn = 0; turn < 3; turn++) {
+    const stop = hook(repo, "claude", "stop", payload);
+    assert.equal(stop.status, 0);
+    assert.equal(stop.stdout, "", "no block and no message");
+    assert.equal(stop.stderr, "");
+  }
+  const body = evidenceJson(repo);
+  assert.equal(body.lifecycle.stop.decision, "allow");
+  assert.equal(body.lifecycle.stop.reason, "unchanged");
+  // Not blocking is not proof: the hook never saw gate evidence.
+  assert.equal(body.hookActive, false);
+  assert.notEqual(inspectAgentHookStatus(repo).state, "degraded");
+
+  const cursor = { conversation_id: "questions-only" };
+  assert.equal(hook(repo, "cursor", "session-start", cursor).status, 0);
+  assert.deepEqual(JSON.parse(hook(repo, "cursor", "stop", { ...cursor, loop_count: 0 }).stdout), {});
+
+  // The moment this conversation changes the worktree, the whole change is gated.
+  for (const [rel, content] of [
+    ["src/core.ts", "export const value = 3;\n"],
+    ["notes.txt", "untracked scratch, edited\n"],
+  ] as const) {
+    const edited = fixtureSession(repo, `edit-${rel}`);
+    write(repo, rel, content);
+    const blocked = hook(repo, "claude", "stop", edited);
+    assert.equal(JSON.parse(blocked.stdout).decision, "block", rel);
+    assert.match(JSON.parse(blocked.stdout).reason, /no matching accepted delivery stamp/);
+  }
+
+  // So is a commit of what it found: the content is the same, the delivery is new.
+  const committing = fixtureSession(repo, "commit-what-was-there");
+  commit(repo, "commit the leftover change");
+  assert.equal(JSON.parse(hook(repo, "claude", "stop", committing).stdout).decision, "block");
+});
+
+function fixtureSession(repo: string, sessionId: string): { session_id: string } {
+  const payload = { session_id: sessionId };
+  assert.equal(hook(repo, "claude", "session-start", payload).status, 0);
+  return payload;
+}
+
+test("undoing its own edits leaves a conversation with nothing to deliver", () => {
+  const repo = fixture();
+  write(repo, "src/core.ts", "export const value = 2;\n");
+  const payload = fixtureSession(repo, "edit-then-revert");
+  write(repo, "src/core.ts", "export const value = 3;\n");
+  assert.equal(JSON.parse(hook(repo, "claude", "stop", payload).stdout).decision, "block");
+  write(repo, "src/core.ts", "export const value = 2;\n");
+  assert.equal(hook(repo, "claude", "stop", payload).stdout, "");
+  assert.equal(evidenceJson(repo).lifecycle.stop.reason, "unchanged");
+});
+
+test("execute mode does not rerun the checks for a conversation that changed nothing", () => {
+  const repo = fixture();
+  write(repo, "src/core.ts", "export const value = 2;\n");
+  const env = { HARNESS_KIT_STOP_MODE: "execute", HK_TEST_FAIL: "1", HK_TEST_MESSAGE: "red" };
+  const payload = { session_id: "execute-unchanged" };
+  assert.equal(hook(repo, "codex", "session-start", payload, env).status, 0);
+  const quiet = hook(repo, "codex", "stop", payload, env);
+  assert.equal(quiet.status, 0);
+  assert.equal(quiet.stdout, "");
+  assert.equal(evidenceJson(repo).lifecycle.stop.reason, "unchanged");
+  write(repo, "test/core.test.ts", "// covers 2\n");
+  assert.equal(JSON.parse(hook(repo, "codex", "stop", payload, env).stdout).decision, "block");
+});
+
+test("a SessionStart the client repeats for the same session keeps the task base", () => {
+  const repo = fixture();
+  const payload = fixtureSession(repo, "resumed");
+  const base = readTaskRecord(repo)?.baseSha;
+  assert.ok(base);
+  write(repo, "src/core.ts", "export const value = 2;\n");
+  write(repo, "test/core.test.ts", "// covers 2\n");
+  commit(repo, "work committed mid-session");
+
+  // Resume or context compaction: same session id, SessionStart fires again.
+  assert.equal(hook(repo, "claude", "session-start", payload).status, 0);
+  assert.equal(readTaskRecord(repo)?.baseSha, base, "the committed work stays in the delivery scope");
+  const stop = hook(repo, "claude", "stop", payload);
+  assert.equal(JSON.parse(stop.stdout).decision, "block");
+  assert.match(JSON.parse(stop.stdout).reason, /scope=task .*changed=2 file\(s\)/);
+
+  // A different session still starts its own task at the current HEAD.
+  fixtureSession(repo, "next-task");
+  assert.notEqual(readTaskRecord(repo)?.baseSha, base);
 });

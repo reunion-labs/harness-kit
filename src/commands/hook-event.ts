@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { cacheRunningCli } from "../cli-cache";
 import { coveringStampEvidence, resolveChangeScope, startTaskRecord } from "../delivery";
 import { collectChanges, EMPTY_TREE_BASE, gitRoot } from "../git";
 import { repoHarnessInvocation } from "../harness-cli";
@@ -112,7 +113,7 @@ function repoArgument(repo: string): string {
 }
 
 const LOOP_EXIT_HINT =
-  "If deliver cannot run in this session, stop and say the change is not verified; an unchanged change is not blocked twice in a row.";
+  "If deliver cannot run in this session, stop and say the change is not verified; the same change is blocked only once per session.";
 
 function deliverBlockMessage(cli: string, repo: string, extra = ""): string {
   const lines = [
@@ -232,22 +233,30 @@ function allowUnverified(agent: HookEventOpts["agent"], notice: string): number 
 }
 
 /**
- * Block this Stop, unless the client re-runs it right after our previous block
- * and the change is byte-for-byte the same. An Agent that cannot deliver here
- * (no tool access, CLI unreachable) would otherwise loop forever; progress
- * (any change) still blocks again. The exit is recorded as lifecycle evidence
- * `loop-exit`, which never counts as gate evidence.
+ * Block this Stop, unless this session already blocked the byte-for-byte same
+ * change. A change is blocked once per session, not once per turn: an Agent
+ * that cannot deliver here (no tool access, CLI unreachable) would otherwise
+ * loop forever, and a conversation that moves on to questions would be stopped
+ * again on every reply. The first Stop after the block is allowed with a notice
+ * that the change is not verified; later Stops on that same change are allowed
+ * quietly. Progress (any change) blocks again. The exit is recorded as
+ * lifecycle evidence `loop-exit`, which never counts as gate evidence.
  */
 function blockStop(ctx: StopContext, mode: StopObservation["mode"], fingerprint: string, reason: string): number {
-  let previous: string | null = null;
+  let previous: ReturnType<typeof readStopGuard> = null;
   try {
     previous = readStopGuard(ctx.repo, ctx.token);
   } catch {
     previous = null;
   }
-  if (ctx.continuing && previous === fingerprint) {
-    clearStopGuard(ctx.repo, ctx.token);
+  if (previous?.fingerprint === fingerprint) {
     observe(ctx, { mode, decision: "allow", reason: "loop-exit", fingerprint }, null);
+    if (previous.notified) return allow(ctx.agent);
+    try {
+      writeStopGuard(ctx.repo, ctx.token, fingerprint, true);
+    } catch {
+      // Unwritable Git admin state only repeats this notice on the next Stop.
+    }
     return allowUnverified(
       ctx.agent,
       "harness-kit: Stop allowed WITHOUT verified delivery: nothing changed since the previous block. " +
@@ -260,6 +269,24 @@ function blockStop(ctx: StopContext, mode: StopObservation["mode"], fingerprint:
     // Unwritable Git admin state only loses the loop exit; the block stands.
   }
   return block(ctx.agent, "stop", reason);
+}
+
+/**
+ * True when the worktree is exactly as this session's SessionStart found it:
+ * same base, same committed, staged, unstaged and untracked content. The
+ * conversation then has nothing of its own to deliver, whatever an earlier
+ * session left behind. Without a SessionStart session, or on any Git failure,
+ * the answer is false and the Stop is judged as before.
+ */
+function unchangedSinceSessionStart(ctx: StopContext): string | null {
+  try {
+    const session = readValidationSession(ctx.repo, ctx.token);
+    if (!session || session.agent === "manual" || !session.initialFingerprint) return null;
+    const current = collectChanges(ctx.repo, session.baseSha ?? EMPTY_TREE_BASE, { mode: "exact" });
+    return current.fingerprint === session.initialFingerprint ? current.fingerprint : null;
+  } catch {
+    return null;
+  }
 }
 
 function scopeFingerprint(repo: string, base?: string | null): string {
@@ -294,6 +321,12 @@ function thinStop(ctx: StopContext): number {
   if (stamp) {
     observe(ctx, { mode: "thin", decision: "allow", reason: "stamp", fingerprint }, { ...stamp, source: "deliver-stamp" });
     return allowStop(ctx);
+  }
+  // Whatever is in the worktree was there before this conversation began.
+  const untouched = unchangedSinceSessionStart(ctx);
+  if (untouched) {
+    observe(ctx, { mode: "thin", decision: "allow", reason: "unchanged", fingerprint: untouched }, null);
+    return allow(ctx.agent);
   }
   observe(ctx, { mode: "thin", decision: "block", reason: "no-stamp", fingerprint }, null);
   return blockStop(
@@ -349,6 +382,13 @@ function executeStop(ctx: StopContext): number {
         "project hook configuration changed after SessionStart; lifecycle proof was discarded. Run deliver to re-accept the current change.",
       ),
     );
+  }
+
+  // A conversation that changed nothing has no checks of its own to rerun.
+  const untouched = unchangedSinceSessionStart(ctx);
+  if (untouched) {
+    observe(ctx, { mode: "execute", decision: "allow", reason: "unchanged", fingerprint: untouched }, null);
+    return allow(agent);
   }
 
   try {
@@ -420,9 +460,15 @@ export function hookEventCmd(repoInput: string, opts: HookEventOpts): number {
     return block(opts.agent, opts.event, `harness-kit cannot resolve repository root: ${(error as Error).message}`);
   }
 
+  // Lets the runner start this exact CLI with `node` next time instead of npx.
+  cacheRunningCli();
+
   if (opts.event === "session-start") {
     try {
       const initial = collectChanges(repo, "HEAD", { mode: "exact" });
+      // The client fires SessionStart again when it resumes or compacts the
+      // same session; the task base belongs to the first one.
+      const resumed = readValidationSession(repo, validationSessionToken(opts.agent, id)) !== null;
       startValidationSession({
         repo,
         agent: opts.agent,
@@ -434,7 +480,7 @@ export function hookEventCmd(repoInput: string, opts: HookEventOpts): number {
         hookForeignFingerprint: foreignHookConfigurationFingerprint(repo, opts.agent) ?? undefined,
       });
       // Optimize: auto task base so deliver can cover commits after session start.
-      if (initial.head) {
+      if (initial.head && !resumed) {
         try {
           startTaskRecord({
             repo,

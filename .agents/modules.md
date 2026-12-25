@@ -111,8 +111,8 @@
 
 ## agent-hooks — Claude Code / Cursor / Codex 的 SessionStart + Stop 生命周期门禁
 - Entry: `src/commands/hook-event.ts`
-- Owns (prod): `src/commands/install-hooks.ts`, `src/commands/stop-hooks.ts`, `src/commands/hook-event.ts`, `src/hook-status.ts`, `src/codex-linked-hooks.ts`
-- Tests: `test/install-hooks.test.ts`, `test/hook-event.test.ts`, `test/codex-linked-hooks.test.ts`
+- Owns (prod): `src/commands/install-hooks.ts`, `src/commands/stop-hooks.ts`, `src/commands/hook-event.ts`, `src/hook-status.ts`, `src/codex-linked-hooks.ts`, `src/cli-cache.ts`
+- Tests: `test/install-hooks.test.ts`, `test/hook-event.test.ts`, `test/codex-linked-hooks.test.ts`, `test/cli-cache.test.ts`
 - Checks: `test`, `typecheck`
 - Test touch: `required`
 - Pitfall: Claude/Codex 用 stdout JSON decision=block；Cursor 用 stdout JSON followup_message
@@ -132,8 +132,11 @@
 - Pitfall: 用户分发器登记必须最后写入；ACTIVE 指纹只绑定 Harness managed 用户入口，不得被无关第三方用户 Hook 变化污染
 - Pitfall: Hook 失败兜底文案不写裸 harness-kit；改兜底文案时把旧文案加进 LEGACY_HOOK_FAILURE_MESSAGES，否则已装配置会被当成第三方条目而重复安装
 - Pitfall: Stop 拦截文案写被门禁 target 的绝对 --repo，不能写 --repo .
-- Pitfall: runner 先读完 stdin 再转给 CLI；CLI 不可用时干净工作区放行，脏工作区每轮只拦一次（stop_hook_active / loop_count 即放行），绝不无限拦截
-- Pitfall: CLI 侧 loop-exit 只在 continuing 且 stop-guard 指纹与上次拦截相同时放行，记 lifecycle reason=loop-exit，永远不算门禁证据
+- Pitfall: runner 先读完 stdin 再转给 CLI；CLI 不可用是门禁自己的故障：SessionStart 以 0 退出且不写 stdout，干净工作区的 Stop 静默放行，脏工作区每份改动只拦一次（状态 id 记在 Git admin dir 的 hook-outage-state），绝不无限拦截，也不往 Git 对象库写东西
+- Pitfall: runner 先用本机缓存的同版本 CLI（node 直接启动），没有或以非零退出才走 npx；缓存只由 node_modules 下已发布的单文件自己写，源码检出和本地构建不写，缓存路径的 shell 写法和 src/cli-cache.ts 必须一致
+- Pitfall: 工作区与 SessionStart 初始指纹完全相同的 Stop 放行且不提示（reason=unchanged），不算门禁证据；thin 模式先看戳再看这条，戳仍覆盖时要记 stamp
+- Pitfall: 同一份改动一个会话只拦一次：stop-guard 指纹相同就放行（不依赖 continuing），第一次提示未验证，之后静默，记 lifecycle reason=loop-exit，永远不算门禁证据；任何新改动照常再拦
+- Pitfall: 客户端恢复或压缩同一会话会再触发 SessionStart：已有该会话记录时不得改写 task base，否则会话里已提交的改动掉出 deliver 范围
 - Pitfall: 客户端配置里的外层 Stop 命令先把 stdin 读进变量再交给 runner，兜底的 stop_hook_active 守卫读这份副本（runner 读完 stdin 后崩溃也只拦一次），放行时同样提示未验证；改命令形状时把旧形状留在 isInstalledAgentHookCommand 的识别里，HARNESS_KIT_CMD override 放在 runner 调用之前
 - Pitfall: 会话中途刷新 hook（upgrade / install-hooks）后，Stop 只在当前 runner 就是本版本、且除 Harness 自己的条目外客户端配置与 SessionStart 时一致才 rebind；第三方改动、linked Codex 一律要新会话
 

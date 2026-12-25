@@ -65,12 +65,14 @@ export interface StopObservation {
   mode: "thin" | "execute";
   decision: "allow" | "block";
   /**
-   * clean: nothing changed since the session base; stamp: a matching accepted
-   * deliver stamp covered the change; checks: execute mode ran run-checks + verify;
-   * no-stamp / scope-error: thin Stop blocked; loop-exit: the client re-ran Stop
-   * right after a block with the change unchanged, so it was allowed unverified.
+   * clean: nothing changed since the task base; stamp: a matching accepted
+   * deliver stamp covered the change; unchanged: the worktree is exactly as this
+   * session found it, so the conversation has nothing of its own to deliver;
+   * checks: execute mode ran run-checks + verify; no-stamp / scope-error: thin
+   * Stop blocked; loop-exit: this exact change was already blocked once in this
+   * session, so it was allowed unverified instead of being blocked every turn.
    */
-  reason: "clean" | "stamp" | "checks" | "no-stamp" | "scope-error" | "loop-exit";
+  reason: "clean" | "stamp" | "unchanged" | "checks" | "no-stamp" | "scope-error" | "loop-exit";
   fingerprint?: string;
   /** This Stop rebound the session to a refreshed Harness hook configuration (see rebindValidationSessionHooks). */
   rebound?: boolean;
@@ -348,24 +350,32 @@ function stopGuardPath(repo: string, token: string): string {
   return join(stateDir(repo), `stop-guard-${token}.json`);
 }
 
+export interface StopGuard {
+  /** Change fingerprint of the last Stop this client session blocked. */
+  fingerprint: string;
+  /** The session was already told this change passes unverified; later Stops stay silent. */
+  notified: boolean;
+}
+
 /**
- * Change fingerprint of the last Stop this client session blocked, or null.
- * Kept apart from the SessionStart session, which a Stop without SessionStart
- * (hooks loaded mid-session) does not have.
+ * The last Stop this client session blocked, or null. Kept apart from the
+ * SessionStart session, which a Stop without SessionStart (hooks loaded
+ * mid-session) does not have. It outlives the turn: the same change is blocked
+ * once per session, not once per turn.
  */
-export function readStopGuard(repo: string, token: string): string | null {
+export function readStopGuard(repo: string, token: string): StopGuard | null {
   const path = stopGuardPath(repo, token);
   try {
     if (Date.now() - statSync(path).mtimeMs > STOP_GUARD_MAX_AGE_MS) return null;
   } catch {
     return null;
   }
-  const value = readJson<{ fingerprint?: unknown }>(path);
-  return typeof value?.fingerprint === "string" ? value.fingerprint : null;
+  const value = readJson<{ fingerprint?: unknown; notified?: unknown }>(path);
+  return typeof value?.fingerprint === "string" ? { fingerprint: value.fingerprint, notified: value.notified === true } : null;
 }
 
-export function writeStopGuard(repo: string, token: string, fingerprint: string): void {
-  writePrivateJson(stopGuardPath(repo, token), { fingerprint, at: new Date().toISOString() });
+export function writeStopGuard(repo: string, token: string, fingerprint: string, notified = false): void {
+  writePrivateJson(stopGuardPath(repo, token), { fingerprint, at: new Date().toISOString(), ...(notified ? { notified: true } : {}) });
   try {
     const now = Date.now();
     for (const name of readdirSync(stateDir(repo))) {
