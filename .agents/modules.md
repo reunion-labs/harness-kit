@@ -139,7 +139,6 @@
 - Pitfall: runner 先用本机缓存的同版本 CLI（node 直接启动），没有或以非零退出才走 npx；缓存只由 node_modules 下已发布的单文件自己写（按内容比对），源码检出和本地构建不写；缓存目录只认绝对路径，shell 写法和 src/cli-cache.ts 必须一致；runner 不校验缓存内容，同一版本号发布后不得再改
 - Pitfall: 工作区与 SessionStart 初始指纹完全相同的 Stop 放行且不提示（reason=unchanged），不算门禁证据；thin 模式先看戳再看这条，戳仍覆盖时要记 stamp；hook 首次见到的会话若 source 为 compact / resume / fork 且工作区有改动，不记初始指纹
 - Pitfall: 同一份改动一个会话只拦一次：stop-guard 指纹相同就放行（不依赖客户端重跑标记），第一次提示未验证，之后静默，记 lifecycle reason=loop-exit，永远不算门禁证据；任何新改动照常再拦；范围算不出时记号必须带工作区指纹，不能是固定字符串
-- Pitfall: 新会话的 SessionStart 对上一个会话留下的未验收改动只提示一次、绝不拦截、不新增状态文件：在改写 task 记录之前读它和那个会话的 lastStop，只有 lastStop 是 loop-exit 或拦截、相对那条 task base 的指纹仍完全相同、且没有覆盖它的戳才提示；指纹一变（别人的提交、新改动）就不提示。Claude / Codex 输出 systemMessage + hookSpecificOutput.additionalContext，Cursor 输出 additional_context
 - Pitfall: 重复的 SessionStart 按 source 处理：compact、未知或缺失沿用 base；resume 仅在上次 Stop 正常放行且工作区干净时重记；只写会话文件，不得移动 latest 指针（会盖掉仍有效的交付戳）；沿用时任务记录不存在要补写
 - Pitfall: Stop 认戳先精确、后按内容：交付证据的 contentFingerprint（base + 各改动路径的磁盘内容）相同、base 和计划指纹未变即放行，用于 deliver 之后的 git add / commit；暂存内容与磁盘不同的路径（部分暂存）不算；deliver、evidence、ci 的结论只看精确指纹，不得改
 - Pitfall: 客户端配置里的外层 Stop 命令先把 stdin 读进变量再交给 runner，兜底的 stop_hook_active 守卫读这份副本（runner 读完 stdin 后崩溃也只拦一次），放行时同样提示未验证；改命令形状时把旧形状留在 isInstalledAgentHookCommand 的识别里，HARNESS_KIT_CMD override 放在 runner 调用之前

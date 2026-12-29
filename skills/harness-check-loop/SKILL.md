@@ -59,7 +59,6 @@ harness-kit deliver --repo .
 - **没装 Hook 也能闭环**：靠 AGENTS 协议 + deliver。合码前的门禁是 MR / PR 上的 `harness-kit ci`：它在 CI 里按同样的规则重新判一遍，不读本地戳和 waiver，所以本地靠 waiver 放过的缺口在 CI 里仍会失败
 - 不要把 `hookActive` 当成交付成功标准：交付看 deliver 的 `accepted`，`hookActive` 只说明 Hook 门禁在这个会话里生效过。`evidence` 顶层的 `agent` 写谁跑了最近一次 deliver：在 Agent 自己的 shell 里跑的是该 Agent（`record.kind: agent-deliver`，`record.hostSessionId` 是那次对话），人工或 CI 跑的是 `manual`；`createdAt` 是这份证据的写入时间，顶层 `session` 是每个 worktree 共用的 deliver 记录 token。Hook 是否生效看 `hookActive` 和 `hookActiveSource`
 - Stop 拦截文案里的 `deliver --repo <绝对路径>` 指向被门禁的 target，照抄即可；不要改成 `--repo .`，在嵌套 target 目录里那会验收错 target
-- 新会话开场提示“上一个会话留下的改动没有验收”时：这只是提示，不会拦这个会话。把它告诉用户；要验收就照抄提示里的 `deliver --repo <路径> --base <sha>`
 - 被拦截后先 deliver。确实交付不了（工具受限、CLI 拿不到）时，改动没变的情况下再结束一次会被放行，记为 `loop-exit`；这**不是**交付成功，回复里要写明“改动未验证”及原因。之后同一份改动不会再拦，也不再提示，所以这句话只有这一次机会说
 
 ## 红线
