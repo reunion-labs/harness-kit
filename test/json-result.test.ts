@@ -552,6 +552,58 @@ test("a manifest that cannot be used is failed in every command, also where a co
   assert.equal(text.stderr, "");
 });
 
+// What 0.10.1 added to the reports: a gap kind (no-behavior-check, blocking or advisory) and the
+// accept-contract-changes action. Neither is a new exit code; each has one outcome everywhere.
+test("0.10.1's refusals are failed, its advisory is passed: code no check can judge, text no test ran for, a drifted contract", () => {
+  const untested = (file: string, content: string): { repo: string; base: string } => {
+    const repo = mkdtempSync(join(tmpdir(), "hk-json-untested-"));
+    git(repo, ["init", "-q", "-b", "main"]);
+    // The 0.10.0 starter's shape: one whitespace check for whatever maps to no module, and no test command.
+    write(repo, ".agents/manifest.yaml", "spec: ai-harness/v0\nidentity: { name: untested, summary: no test command }\ncapabilities:\n  diff_check: { run: \"git diff --check HEAD\" }\nvalidation:\n  defaults:\n    no_match: [diff_check]\n");
+    write(repo, "lib/tool.js", "exports.tool = 1;\n");
+    write(repo, "settings.json", '{ "level": 1 }\n');
+    quiet(() => syncCmd(repo, { createEntry: true }));
+    const base = commit(repo, "initial");
+    write(repo, file, content);
+    return { repo, base };
+  };
+
+  // Code, and nothing that could say it works: judged, and not accepted.
+  const code = untested("lib/tool.js", "exports.tool = 2;\n");
+  const blocking = (gaps: any[]) => gaps.filter((gap) => gap.kind === "no-behavior-check").map((gap) => [gap.severity, gap.where]);
+  const ran = own(cli(code.repo, ["run-checks", "--base", code.base, "--json"]), "run-checks", { exit: 1, outcome: "failed" }, "run-checks on unowned code without a test command");
+  assert.deepEqual(blocking(ran.gaps), [["blocking", "lib/tool.js"]]);
+  const delivered = own(cli(code.repo, ["deliver", "--base", code.base, "--json"]), "deliver", { exit: 1, outcome: "failed" }, "deliver on unowned code without a test command");
+  assert.equal(delivered.status, "needs-work");
+  const gated = own(cli(code.repo, ["ci", "--base", code.base, "--no-fetch", "--json"]), "ci", { exit: 1, outcome: "failed" }, "ci on unowned code without a test command");
+  assert.deepEqual([gated.status, gated.blockingGaps.map((gap: any) => gap.kind)], ["failed", ["no-behavior-check"]]);
+  // plan-checks only plans: the gap is in the plan, and planning succeeded.
+  const planned = own(cli(code.repo, ["plan-checks", "--base", code.base, "--json"]), "plan-checks", { exit: 0, outcome: "passed" }, "plan-checks on unowned code without a test command");
+  assert.deepEqual(blocking(planned.gaps), [["blocking", "lib/tool.js"]]);
+
+  // Configuration only: accepted as in 0.10.0, and the advisory says no test ran.
+  const text = untested("settings.json", '{ "level": 2 }\n');
+  const accepted = own(cli(text.repo, ["deliver", "--base", text.base, "--json"]), "deliver", { exit: 0, outcome: "passed" }, "deliver on unowned configuration without a test command");
+  assert.equal(accepted.status, "accepted");
+  assert.deepEqual(blocking(accepted.runChecks.gaps), [["advisory", "settings.json"]]);
+  own(cli(text.repo, ["ci", "--base", text.base, "--no-fetch", "--json"]), "ci", { exit: 0, outcome: "passed" }, "ci on unowned configuration without a test command");
+
+  // A registered interface that left its baseline: failed in verify and deliver, with the command that settles it.
+  const { repo, base } = adopted("none");
+  write(repo, ".agents/manifest.yaml", `${MANIFEST}contracts:\n  - id: api\n    kind: other\n    desc: the exported names\n    snapshot: cat src/core.ts\n`);
+  quiet(() => syncCmd(repo));
+  assert.equal(cli(repo, ["accept-contract", "--id", "api"]).status, 0);
+  const accepting = commit(repo, "register the contract");
+  write(repo, "src/core.ts", "export const core = 2;\n");
+  write(repo, "test/core.test.ts", "// covers 2\n");
+  const verified = own(cli(repo, ["verify", "--json"]), "verify", { exit: 1, outcome: "failed" }, "verify on a drifted contract");
+  assert.deepEqual(verified.nextActions.filter((action: any) => action.priority === "required").map((action: any) => action.id), ["accept-contract-changes"]);
+  const drifted = own(cli(repo, ["deliver", "--base", accepting, "--json"]), "deliver", { exit: 1, outcome: "failed" }, "deliver on a drifted contract");
+  assert.deepEqual(drifted.nextActions.filter((action: any) => action.priority === "required").map((action: any) => action.id), ["fix-delivery-failures", "accept-contract-changes"]);
+  assert.match(drifted.result.summary, /^deliver: /);
+  void base;
+});
+
 test("a report larger than a pipe buffer still arrives as one whole document", () => {
   // Hundreds of declared authorities nobody reviewed: a verify report well beyond 64 KiB.
   const repo = mkdtempSync(join(tmpdir(), "hk-json-large-"));

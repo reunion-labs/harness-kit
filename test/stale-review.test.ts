@@ -478,3 +478,57 @@ test("target-missing for targets that are not one file: a directory counts when 
   assert.deepEqual(inspectContextFreshness(card, loadManifest(card)), []);
   assert.equal(verifyJson(card).code, 0);
 });
+
+// 0.10.1 runs the repository's tests for code no module owns, and refuses it when no check can
+// judge it. A stale review in the same change stays what it is in both cases: said, not judged.
+test("a stale review next to 0.10.1's rule for unowned code: advisory when the tests run, and still only advisory when the code is refused", () => {
+  const starter = (capabilities: string): { repo: string; base: string } => {
+    const repo = mkdtempSync(join(tmpdir(), "hk-stale-unowned-"));
+    git(repo, ["init", "-q"]);
+    write(
+      repo,
+      ".agents/manifest.yaml",
+      `spec: ai-harness/v0\nidentity: { name: stale-unowned, summary: stale review and unowned code }\ncapabilities:\n  diff_check: { run: "git diff --check HEAD" }\n${capabilities}` +
+        "knowledge:\n  - path: knowledge/api.md\n    authority: derived\n    binds: [lib/api.js]\nvalidation:\n  defaults:\n    no_match: [diff_check]\n",
+    );
+    write(repo, ".agents/knowledge/api.md", "The route is /v1.\n");
+    write(repo, "lib/api.js", "exports.route = '/v1';\n");
+    silent(() => syncCmd(repo, { createEntry: true }));
+    recordContextReview(repo, loadManifest(repo), { path: "knowledge/api.md", reason: "fixture review" });
+    git(repo, ["add", "."]);
+    git(repo, ["-c", "user.name=Harness Test", "-c", "user.email=harness@example.test", "commit", "-qm", "reviewed"]);
+    const base = git(repo, ["rev-parse", "HEAD"]);
+    // lib/api.js maps to no module, and it is the source the reviewed document is bound to.
+    write(repo, "lib/api.js", "exports.route = '/v2';\n");
+    return { repo, base };
+  };
+  const stale = [[KEY, "sources-changed", "advisory"]];
+  const reviewActions = (body: any) => body.nextActions.filter((action: any) => action.id === "record-context-reviews").map((action: any) => action.priority);
+
+  // A test command exists: it runs for the unowned code, the change is accepted, the review is named as stale.
+  const tested = starter('  test: { run: "node -e 0" }\n');
+  const accepted = deliverJson(tested.repo, tested.base);
+  assert.deepEqual([accepted.code, accepted.body.status], [0, "accepted"], JSON.stringify(accepted.body.errors));
+  assert.deepEqual(accepted.body.runChecks.passed, ["diff_check", "test"]);
+  assert.deepEqual(accepted.body.staleContext.map((issue: any) => [issue.key, issue.code, issue.severity]), stale);
+  assert.deepEqual(reviewActions(accepted.body), ["recommended"]);
+  const text = deliverText(tested.repo, tested.base).output;
+  assert.match(text, /run-checks: verified(-with-advisories)? \(2 passed, 0 failed\); passed: diff_check, test\n/);
+  assert.match(text, new RegExp(`context review: 1 stale item\\(s\\) — ${NOTE.replace(/[.;]/g, "\\$&")}:`));
+  assert.match(text, /deliver: ACCEPTED/);
+  assert.deepEqual([ciJson(tested.repo, tested.base).code, ciJson(tested.repo, tested.base).body.status], [0, "passed"]);
+
+  // No test command: the code is refused for that reason alone. The stale review does not become a
+  // required step, and is not what the NEXT list asks for.
+  const untested = starter("");
+  const refused = deliverJson(untested.repo, untested.base);
+  assert.deepEqual([refused.code, refused.body.status, refused.body.verifyPassed], [1, "needs-work", true]);
+  assert.deepEqual(refused.body.runChecks.gaps.filter((gap: any) => gap.severity === "blocking").map((gap: any) => [gap.kind, gap.where]), [["no-behavior-check", "lib/api.js"]]);
+  assert.deepEqual(refused.body.staleContext.map((issue: any) => [issue.key, issue.code, issue.severity]), stale);
+  assert.deepEqual(reviewActions(refused.body), ["recommended"]);
+  assert.doesNotMatch(refused.body.next.join("\n"), /record-context-review/);
+  assert.match(refused.body.next.join("\n"), /capabilities\.test/);
+  const gate = ciJson(untested.repo, untested.base);
+  assert.deepEqual([gate.code, gate.body.status, gate.body.verifyPassed], [1, "failed", true]);
+  assert.deepEqual(gate.body.blockingGaps.map((gap: any) => gap.kind), ["no-behavior-check"]);
+});
