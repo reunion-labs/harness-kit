@@ -1014,3 +1014,102 @@ test("a delivery stamp without a content fingerprint is matched exactly, as befo
   execFileSync("git", ["add", "."], { cwd: repo });
   assert.equal(stopVerdict(repo, payload), "block");
 });
+
+// ── a change the previous session left unverified (0.10.1) ─────────────────
+
+/** A session that edits, commits, is blocked once and then let go unverified. Returns the base it started from. */
+function leaveUnverified(repo: string, sessionId: string, agent: "claude" | "cursor" | "codex" = "claude", commitIt = true): string {
+  const base = head(repo);
+  const payload = agent === "cursor" ? { conversation_id: sessionId } : { session_id: sessionId };
+  assert.equal(hook(repo, agent, "session-start", payload).status, 0);
+  write(repo, "src/core.ts", `export const value = "${sessionId}";\n`);
+  write(repo, "test/core.test.ts", `// covers ${sessionId}\n`);
+  if (commitIt) commit(repo, `work of ${sessionId}`);
+  const blocked = hook(repo, agent, "stop", { ...payload, loop_count: 0 });
+  assert.match(blocked.stdout, /deliver/, "blocked once");
+  assert.equal(hook(repo, agent, "stop", { ...payload, stop_hook_active: true, loop_count: 1 }).status, 0, "then let go, unverified");
+  return base;
+}
+
+test("a new session is told once about the change the previous one left unverified, and is never blocked for it", () => {
+  const repo = fixture();
+  write(repo, ".agents/harness.lock.json", LOCK("1.2.3"));
+  syncCmd(repo, {}); // the generated files name the pinned CLI
+  commit(repo, "pin harness");
+  const base = leaveUnverified(repo, "left-broken");
+  const command = `npx -y @erzhe/harness-kit@1.2.3 deliver --repo ${realpathSync(repo)} --base ${base}`;
+
+  const next = { session_id: "next-day" };
+  const started = hook(repo, "claude", "session-start", { ...next, source: "startup" });
+  assert.equal(started.status, 0, "a notice, not a block");
+  const body = JSON.parse(started.stdout);
+  assert.equal(body.decision, undefined);
+  assert.equal(body.continue, undefined);
+  assert.match(body.systemMessage, /previous session in this worktree \(claude\) ended with a change that was never accepted: 2 file\(s\) since /);
+  assert.match(body.systemMessage, /This session is not blocked for it/);
+  assert.ok(body.systemMessage.includes(command), body.systemMessage);
+  assert.deepEqual(body.hookSpecificOutput, { hookEventName: "SessionStart", additionalContext: body.systemMessage });
+  // The new session starts from the current HEAD, as before: questions only, nothing to deliver, no block.
+  assert.equal(readTaskRecord(repo)?.baseSha, head(repo));
+  for (let turn = 0; turn < 2; turn++) assert.equal(stopVerdict(repo, next), "quiet");
+  assert.equal(evidenceJson(repo).lifecycle.stop.reason, "clean");
+
+  // Once: not when the client repeats this session's SessionStart, and not for the session after it.
+  assert.equal(hook(repo, "claude", "session-start", { ...next, source: "compact" }).stdout, "");
+  assert.equal(hook(repo, "claude", "session-start", { session_id: "day-after", source: "startup" }).stdout, "");
+
+  // The command it names judges exactly that change.
+  const delivered = spawnSync(TSX, [CLI, ...command.split(" ").slice(3), "--json"], { cwd: repo, encoding: "utf8" });
+  const report = JSON.parse(delivered.stdout);
+  assert.equal(report.scope, "explicit-base");
+  assert.deepEqual(report.changed, ["src/core.ts", "test/core.test.ts"]);
+  assert.equal(report.status, "accepted");
+});
+
+test("each client gets the notice in the shape its SessionStart accepts, also for a change left uncommitted", () => {
+  const cursorRepo = fixture();
+  const cursorBase = leaveUnverified(cursorRepo, "cursor-left", "cursor", false);
+  const cursor = JSON.parse(hook(cursorRepo, "cursor", "session-start", { conversation_id: "cursor-next" }).stdout);
+  assert.deepEqual(Object.keys(cursor), ["additional_context"]);
+  assert.match(cursor.additional_context, /previous session in this worktree \(cursor\) ended with a change that was never accepted/);
+  assert.ok(cursor.additional_context.includes(`--base ${cursorBase}`));
+  // The leftover is the state the new conversation found: it is not blocked for it.
+  assert.deepEqual(JSON.parse(hook(cursorRepo, "cursor", "stop", { conversation_id: "cursor-next", loop_count: 0 }).stdout), {});
+
+  const codexRepo = fixture();
+  leaveUnverified(codexRepo, "codex-left", "codex");
+  // Another client opening the same worktree is told about it as well.
+  const codex = JSON.parse(hook(codexRepo, "claude", "session-start", { session_id: "claude-next" }).stdout);
+  assert.match(codex.systemMessage, /previous session in this worktree \(codex\)/);
+  assert.equal(codex.hookSpecificOutput.hookEventName, "SessionStart");
+});
+
+test("no notice when the previous change was delivered, when HEAD moved since, or when nothing was left", () => {
+  // Delivered after the unverified exit: nothing is left to say.
+  const delivered = fixture();
+  const base = leaveUnverified(delivered, "delivered-later");
+  const accepted = spawnSync(TSX, [CLI, "deliver", "--repo", delivered, "--base", base, "--json"], { cwd: delivered, encoding: "utf8" });
+  assert.equal(JSON.parse(accepted.stdout).status, "accepted", accepted.stdout);
+  assert.equal(hook(delivered, "claude", "session-start", { session_id: "after-delivery" }).stdout, "");
+
+  // Someone else's commit arrived on top: the range is no longer only that session's change, so say nothing.
+  const moved = fixture();
+  leaveUnverified(moved, "then-pulled");
+  write(moved, "docs/other.md", "a colleague's commit\n");
+  commit(moved, "someone else's work");
+  assert.equal(hook(moved, "claude", "session-start", { session_id: "after-pull" }).stdout, "");
+
+  // A continued conversation the hook never saw, on a dirty worktree: the Stop gate still judges it,
+  // so nothing promises it will not be blocked.
+  const continued = fixture();
+  leaveUnverified(continued, "before-resume", "claude", false);
+  const resumed = { session_id: "resumed-elsewhere" };
+  assert.equal(hook(continued, "claude", "session-start", { ...resumed, source: "resume" }).stdout, "");
+  assert.equal(stopVerdict(continued, resumed), "block");
+
+  // A session that ended clean, or one that only asked questions, leaves nothing behind.
+  const clean = fixture();
+  fixtureSession(clean, "asked-questions");
+  assert.equal(stopVerdict(clean, { session_id: "asked-questions" }), "quiet");
+  assert.equal(hook(clean, "claude", "session-start", { session_id: "after-questions" }).stdout, "");
+});

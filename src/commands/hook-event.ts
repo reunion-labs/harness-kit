@@ -1,6 +1,13 @@
 import { readFileSync } from "node:fs";
 import { cacheRunningCli } from "../cli-cache";
-import { coveringStampEvidence, movedStampEvidence, readTaskRecord, resolveChangeScope, startTaskRecord } from "../delivery";
+import {
+  coveringStampEvidence,
+  movedStampEvidence,
+  readTaskRecord,
+  resolveChangeScope,
+  startTaskRecord,
+  type ChangeScope,
+} from "../delivery";
 import { collectChanges, EMPTY_TREE_BASE, gitRoot } from "../git";
 import { repoHarnessInvocation } from "../harness-cli";
 import { agentHookConfigurationFingerprint, foreignHookConfigurationFingerprint } from "../hook-status";
@@ -96,6 +103,22 @@ function captureStdout(fn: () => number): { code: number; output: string } {
 
 function allow(agent: HookEventOpts["agent"]): number {
   if (agent === "cursor") process.stdout.write("{}\n");
+  return 0;
+}
+
+/**
+ * SessionStart is allowed, with one thing the new conversation should know.
+ * Each client reads it where its SessionStart takes context: Cursor as
+ * `additional_context`, Claude Code and Codex as `additionalContext` (for the
+ * Agent) with `systemMessage` (shown to the user).
+ */
+function allowSessionWithNotice(agent: HookEventOpts["agent"], notice: string): number {
+  process.stderr.write(notice + "\n");
+  if (agent === "cursor") process.stdout.write(JSON.stringify({ additional_context: notice }) + "\n");
+  else
+    process.stdout.write(
+      JSON.stringify({ systemMessage: notice, hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: notice } }) + "\n",
+    );
   return 0;
 }
 
@@ -466,6 +489,43 @@ function executeStop(ctx: StopContext): number {
   return blockStop(ctx, "execute", fingerprint, failureMessage(report, verifyDetails, token, cli, repo));
 }
 
+const HOOK_AGENTS: readonly string[] = ["claude", "cursor", "codex"];
+
+/**
+ * What a new session is told, once, about the session before it in this
+ * worktree: that one's last Stop was let go unverified (or it ended while
+ * blocked), and the change it stopped on is still here byte for byte with no
+ * accepted delivery. The new session starts from the current HEAD, so nothing
+ * else would ever mention that change again. It is a notice, never a block.
+ *
+ * Read from what already exists: the task record names the session that wrote
+ * it, and that session's record holds the fingerprint its last Stop judged.
+ * The fingerprint must still be equal, so commits that arrived since (a pull,
+ * someone else's work) end the notice instead of being blamed on that session.
+ * Must run before this SessionStart replaces the task record.
+ */
+function unverifiedLeftover(repo: string, agent: HookEventOpts["agent"], id: string, cli: string): string | null {
+  try {
+    const task = readTaskRecord(repo);
+    if (!task?.hostSessionId || !task.agent || !HOOK_AGENTS.includes(task.agent)) return null;
+    if (task.agent === agent && task.hostSessionId === id) return null;
+    const stop = readValidationSession(repo, validationSessionToken(task.agent as HookEventOpts["agent"], task.hostSessionId))?.lastStop;
+    if (!stop?.fingerprint || !(stop.reason === "loop-exit" || stop.decision === "block")) return null;
+    const changes = collectChanges(repo, task.baseSha, { mode: "exact" });
+    if (!changes.files.length || changes.fingerprint !== stop.fingerprint) return null;
+    const scope: ChangeScope = { kind: "task", base: task.baseSha, mode: "exact", changes, task };
+    if (coveringStampEvidence(repo, scope) || movedStampEvidence(repo, scope)) return null;
+    const shown = changes.files.slice(0, 5).join(", ") + (changes.files.length > 5 ? `, … (+${changes.files.length - 5})` : "");
+    return (
+      `harness-kit: the previous session in this worktree (${task.agent}) ended with a change that was never accepted: ` +
+      `${changes.files.length} file(s) since ${task.baseSha.slice(0, 12)} (${shown}). This session is not blocked for it and starts from the current HEAD. ` +
+      `To verify that change: ${cli} deliver --repo ${repoArgument(repo)} --base ${task.baseSha}`
+    );
+  } catch {
+    return null; // the notice is a courtesy; SessionStart never fails for it
+  }
+}
+
 export function hookEventCmd(repoInput: string, opts: HookEventOpts): number {
   let payload: HookPayload;
   try {
@@ -506,6 +566,9 @@ export function hookEventCmd(repoInput: string, opts: HookEventOpts): number {
       // No record of a conversation that already ran: do not take a worktree
       // that may hold its own work for the state it found.
       const unseenPast = prior === null && CONTINUED_SOURCES.includes(source) && dirty;
+      // Only a session the hook has not seen yet: a repeated SessionStart is the same conversation.
+      // And not a continued conversation on a dirty worktree: the Stop gate still judges that one.
+      const leftover = prior === null && !unseenPast ? unverifiedLeftover(repo, opts.agent, id, repoHarnessInvocation(repo)) : null;
       startValidationSession({
         repo,
         agent: opts.agent,
@@ -533,7 +596,7 @@ export function hookEventCmd(repoInput: string, opts: HookEventOpts): number {
           // Task start is an optimization; never fail SessionStart for it.
         }
       }
-      return allow(opts.agent);
+      return leftover ? allowSessionWithNotice(opts.agent, leftover) : allow(opts.agent);
     } catch (error) {
       return block(opts.agent, opts.event, `harness-kit could not capture the session baseline: ${(error as Error).message}`);
     }
