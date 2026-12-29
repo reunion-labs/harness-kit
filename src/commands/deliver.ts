@@ -197,7 +197,9 @@ function reportHuman(report: DeliverReport, cli: string): void {
     info(`  using worktree diff vs HEAD (no task base); for committed task range run: ${cli} task-start`);
   }
   if (report.runChecks) {
-    info(`  run-checks: ${report.runChecks.status} (${report.runChecks.passed.length} passed, ${report.runChecks.failed.length} failed)`);
+    // Name what passed: an ACCEPTED is only worth what the checks behind it looked at.
+    const passed = report.runChecks.passed.length ? `; passed: ${report.runChecks.passed.join(", ")}` : "";
+    info(`  run-checks: ${report.runChecks.status} (${report.runChecks.passed.length} passed, ${report.runChecks.failed.length} failed)${passed}`);
     for (const failure of report.runChecks.failed.slice(0, 5)) {
       err(`${failure.id}: FAILED (exit ${failure.code}) — ${failure.cmd}`);
       for (const line of failure.logTail.split("\n")) if (line) info(`       ${line}`);

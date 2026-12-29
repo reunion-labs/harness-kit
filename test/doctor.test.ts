@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { doctorCmd } from "../src/commands/doctor";
 import { syncCmd } from "../src/commands/sync";
 import { loadManifest } from "../src/manifest";
-import { capabilitiesWithoutDiffBase, diffCheckWithoutBase, DIFF_CHECK_RUN } from "../src/diff-check";
+import { capabilitiesWithoutDiffBase, diffCheckWithoutBase, DIFF_CHECK_RUN, whitespaceOnlyCheck } from "../src/diff-check";
 import { recordContextReview } from "../src/state";
 
 function write(repo: string, rel: string, content: string): void {
@@ -437,6 +437,14 @@ test("a git diff --check without a base is recognized however it is spelled, and
   );
 });
 
+test("a whitespace-only check is one that does nothing but git diff --check", () => {
+  for (const run of [DIFF_CHECK_RUN, "git diff --check", "git diff --cached --check && git diff --check HEAD", "git --no-pager diff --check origin/main -- src"])
+    assert.equal(whitespaceOnlyCheck(run), true, run);
+  // Anything else on the line, or anything it cannot read as that call, is a real check.
+  for (const run of ["pnpm lint && git diff --check", "git diff --check | tee ws.log", "git diff --stat", "FOO=1 git diff --check", "sh -c 'git diff --check'", "pnpm test", ""])
+    assert.equal(whitespaceOnlyCheck(run), false, run);
+});
+
 function loadManifestFrom(capabilities: Record<string, { run: string }>) {
   return { spec: "ai-harness/v0", identity: { name: "x" }, capabilities } as Parameters<typeof capabilitiesWithoutDiffBase>[0];
 }
@@ -456,6 +464,26 @@ test("doctor says a base-less diff check passes in CI without checking anything,
   write(repo, ".agents/manifest.yaml", manifest(DIFF_CHECK_RUN));
   syncCmd(repo, {});
   assert.doesNotMatch(capture(() => doctorCmd(repo)).output, /without a base/);
+});
+
+test("doctor says when no check can judge code that maps to no module, and stops once one can", () => {
+  const repo = mkdtempSync(join(tmpdir(), "hk-doctor-no-behavior-check-"));
+  const manifest = (capabilities: string, noMatch = "[diff_check]") =>
+    `spec: ai-harness/v0\nidentity: { name: ws, summary: whitespace }\ncapabilities:\n  diff_check: { run: ${JSON.stringify(DIFF_CHECK_RUN)} }\n${capabilities}validation:\n  defaults:\n    no_match: ${noMatch}\n`;
+  write(repo, ".agents/manifest.yaml", manifest("  typecheck: { run: tsc --noEmit }\n  deploy: { run: sh deploy.sh, mutating: true }\n"));
+  syncCmd(repo, { createEntry: true });
+  const bare = capture(() => doctorCmd(repo));
+  assert.equal(bare.code, 0, "advisory: it says what deliver will refuse, it does not fail the health check");
+  assert.match(
+    bare.output,
+    /WARN validation\.defaults\.no_match \(diff_check\) only looks at whitespace and no runnable `test` capability is declared: a code change that maps to no module is not accepted \(no-behavior-check\)\. Declare the repository's real test command as capabilities\.test, or list the capability that runs its tests in no_match/,
+  );
+  // Either way out silences it: the test fallback, or a real check in no_match.
+  for (const fixed of [manifest("  test: { run: pnpm test }\n"), manifest("  typecheck: { run: tsc --noEmit }\n", "[diff_check, typecheck]")]) {
+    write(repo, ".agents/manifest.yaml", fixed);
+    syncCmd(repo, {});
+    assert.doesNotMatch(capture(() => doctorCmd(repo)).output, /only looks at whitespace/);
+  }
 });
 
 test("doctor checks that declared CI configs exist and pin the lock's version", () => {

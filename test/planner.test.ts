@@ -381,3 +381,92 @@ test("declared CI configs are Harness paths; other pipeline files stay unmapped"
   const undeclared = planChecks(withModules({ modules: m.modules }), [".gitlab-ci.yml"]);
   assert.equal(undeclared.gaps.find((gap) => gap.kind === "unmapped-file")?.where, ".gitlab-ci.yml");
 });
+
+// ── a change only a whitespace check would judge (0.10.1) ──────────────────
+const DIFF_CHECK = { run: "git diff --check ${HARNESS_KIT_BASE:-HEAD}" };
+
+function starter(capabilities: Manifest["capabilities"], extra: Partial<Manifest> = {}): Manifest {
+  return { ...base, capabilities: { ...capabilities, diff_check: DIFF_CHECK }, validation: { defaults: { no_match: ["diff_check"] } }, ...extra };
+}
+
+test("code no module owns also runs test when only a whitespace check was selected", () => {
+  const p = planChecks(starter({ test: { run: "npm test" } }), ["src/math.js"]);
+  assert.deepEqual(
+    p.checks.map((check) => [check.id, check.reason]),
+    [["diff_check", "no_match"], ["test", "untested"]],
+  );
+  assert.ok(!p.gaps.some((gap) => gap.severity === "blocking"), JSON.stringify(p.gaps));
+});
+
+test("documents and repository metadata stay on the whitespace check, as in 0.10.0", () => {
+  const m = starter({ test: { run: "npm test" } });
+  const inert = ["README.md", "docs/guide/intro.mdx", "docs/api.rst", "LICENSE", "NOTICE.txt", "CHANGELOG.md", ".gitignore", "pkg/.gitkeep", ".github/CODEOWNERS"];
+  const p = planChecks(m, inert);
+  assert.deepEqual(p.checks, [{ id: "diff_check", reason: "no_match" }]);
+  assert.ok(!p.gaps.some((gap) => gap.severity === "blocking"), JSON.stringify(p.gaps));
+  // Without any test capability they are still accepted on the whitespace check.
+  const bare = planChecks(starter({}), inert);
+  assert.deepEqual(bare.checks, [{ id: "diff_check", reason: "no_match" }]);
+  assert.ok(!bare.gaps.some((gap) => gap.severity === "blocking"), JSON.stringify(bare.gaps));
+  // Files that look like prose but drive a build are not on the list.
+  for (const file of ["requirements.txt", "CMakeLists.txt", "config/app.yaml", "package.json", "Makefile"])
+    assert.ok(planChecks(m, [file]).checks.some((check) => check.id === "test"), file);
+});
+
+test("without a check that can judge it, unowned code is a blocking gap that says what to declare", () => {
+  const p = planChecks(starter({ build: { run: "tsc -p ." }, typecheck: { run: "tsc --noEmit" }, deploy: { run: "sh deploy.sh", mutating: true } }), [
+    "src/math.ts",
+    "README.md",
+  ]);
+  assert.deepEqual(p.checks, [{ id: "diff_check", reason: "no_match" }]);
+  const gap = p.gaps.find((item) => item.kind === "no-behavior-check");
+  assert.equal(gap?.severity, "blocking");
+  assert.equal(gap?.where, "src/math.ts", "the document is not what lacks a check");
+  assert.match(gap!.why, /diff_check/);
+  assert.match(gap!.suggestion, /capabilities\.test/);
+  assert.match(gap!.suggestion, /写进 validation\.defaults\.no_match/);
+  // Which declared capability says "the code works" is the repository's call: none is proposed by name.
+  assert.doesNotMatch(gap!.suggestion, /build|typecheck|deploy/);
+
+  // A test capability that cannot run automatically, or is itself a whitespace check, is no fallback.
+  for (const test of [{ run: "npm test", mutating: true }, { run: "npm test", background: true }, { run: "git diff --check HEAD~1" }])
+    assert.ok(planChecks(starter({ test }), ["src/math.ts"]).gaps.some((item) => item.kind === "no-behavior-check"), JSON.stringify(test));
+});
+
+test("a plan that already has a real check, a module or a profile is exactly the 0.10.0 plan", () => {
+  // no_match names a real check: nothing is added.
+  const real = planChecks({ ...starter({ test: { run: "npm test" }, lint: { run: "eslint ." } }), validation: { defaults: { no_match: ["diff_check", "lint"] } } }, ["src/math.js"]);
+  assert.deepEqual(real.checks.map((check) => check.id), ["diff_check", "lint"]);
+
+  // A module's own declaration is respected, even when it is only the whitespace check.
+  const docs = starter(
+    { test: { run: "npm test" } },
+    { modules: [{ name: "assets", role: "r", entry: [], owns: ["assets/**"], checks: ["diff_check"] }] },
+  );
+  const owned = planChecks(docs, ["assets/logo.svg"]);
+  assert.deepEqual(owned.checks, [{ id: "diff_check", reason: "module:assets" }]);
+  assert.ok(!owned.gaps.some((gap) => gap.kind === "no-behavior-check"));
+
+  // ...but a file no module owns beside it is still unjudged code.
+  const beside = planChecks(docs, ["assets/logo.svg", "scripts/release.sh"]);
+  assert.deepEqual(beside.checks.map((check) => [check.id, check.reason]), [["diff_check", "module:assets"], ["test", "untested"]]);
+
+  // A profile replaces the checks by the user's own choice.
+  const profiled = planChecks({ ...starter({ test: { run: "npm test" } }), validation: { checksets: { ws: { checks: ["diff_check"] } } } }, ["src/math.js"], { profile: "ws" });
+  assert.deepEqual(profiled.checks, [{ id: "diff_check", reason: "profile:ws" }]);
+  assert.ok(!profiled.gaps.some((gap) => gap.kind === "no-behavior-check"));
+
+  // Nothing selected at all stays the 0.10.0 gap: this release never accepts what 0.10.0 rejected.
+  const none = planChecks({ ...base, capabilities: { test: { run: "npm test" } } }, ["src/math.js"]);
+  assert.deepEqual(none.checks, []);
+  assert.ok(none.gaps.some((gap) => gap.kind === "no-checks-selected"));
+  assert.ok(!none.gaps.some((gap) => gap.kind === "no-behavior-check"));
+});
+
+test("Harness paths and declared CI configs never need the fallback", () => {
+  const m = { ...starter({ test: { run: "npm test" } }) };
+  m.validation = { ...m.validation, ci_configs: [".github/workflows/harness.yml"] };
+  const p = planChecks(m, [".agents/manifest.yaml", "AGENTS.md", ".claude/settings.json", ".github/workflows/harness.yml"]);
+  assert.deepEqual(p.checks, [{ id: "diff_check", reason: "no_match" }]);
+  assert.ok(!p.gaps.some((gap) => gap.kind === "no-behavior-check"));
+});

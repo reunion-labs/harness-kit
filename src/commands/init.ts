@@ -5,7 +5,8 @@ import { DIFF_CHECK_RUN } from "../diff-check";
 import { inspectManagedFiles, writeManagedFiles, type ManagedFileTarget } from "../managed-files";
 import pkg from "../../package.json";
 import { repoHarnessInvocation } from "../harness-cli";
-import { err, info, ok } from "../util";
+import { UNTESTED_FALLBACK } from "../planner";
+import { err, info, ok, warn } from "../util";
 import { initialUpgradeState, UPGRADE_STATE_REL } from "../upgrade";
 
 interface Starter {
@@ -104,6 +105,7 @@ function manifestTemplate(name: string, starter: Starter): string {
     // Whitespace errors in the task diff; HARNESS_KIT_BASE is the task base when run-checks runs it.
     ["diff_check", DIFF_CHECK_RUN, DIFF_CHECK_DESC],
   ];
+  const hasTest = starter.capabilities.some(([verb]) => verb === UNTESTED_FALLBACK);
   const capabilities = declared
     .map(([verb, run, desc]) => `  ${verb}: { run: ${JSON.stringify(run)}${desc ? `, desc: ${JSON.stringify(desc)}` : ""} }`)
     .join("\n");
@@ -136,7 +138,9 @@ knowledge:
 
 validation:
   defaults:
-    # Changes that map to no module still get a check instead of no-checks-selected.
+    # Checks for a change that maps to no module. diff_check only looks at whitespace, so when
+    # such a change touches more than documents, harness-kit also runs capabilities.test.
+    # ${hasTest ? "Replace this with real modules[] as the repository takes shape." : "None is declared yet: declare this repository's real test command, or code changes are not accepted."}
     no_match: [diff_check]
 
 playbooks:
@@ -186,6 +190,11 @@ export function initCmd(repo: string, name: string, force: boolean): number {
   for (const path of result.written) ok(`wrote ${path}`);
 
   info(`\nStarter capabilities come from ${starter.detected}; confirm each command before relying on it.`);
+  if (!starter.capabilities.some(([verb]) => verb === UNTESTED_FALLBACK))
+    warn(
+      `no test command was detected: declare the real one as capabilities.${UNTESTED_FALLBACK} in .agents/manifest.yaml. ` +
+        "Until a check can judge it, a code change that maps to no module is not accepted (documents still are).",
+    );
   const cli = repoHarnessInvocation(repo);
   info("Next: fill in .agents/manifest.yaml. Plain sync does not create the first AGENTS.md:");
   info(`  existing repository: follow \`${cli} onboard\` (prepare-adoption -> blind audit -> sync --adopt-existing)`);
