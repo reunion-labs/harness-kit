@@ -2,7 +2,7 @@ import { existsSync, statSync } from "node:fs";
 import { isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import fg from "fast-glob";
 import type { Knowledge, Manifest, Module } from "./manifest";
-import { hashFile, readText, sha256, writeText } from "./util";
+import { hashFile, readText, sha256, UsageError, writeText } from "./util";
 
 export const STATE_REL = ".agents/.harness-state.json";
 
@@ -27,6 +27,7 @@ export interface HarnessState {
 
 export type ContextFreshnessCode =
   | "source-missing"
+  | "target-missing"
   | "authority-changed"
   | "review-missing"
   | "content-changed"
@@ -43,19 +44,39 @@ export interface ContextFreshnessIssue {
   code: ContextFreshnessCode;
   reason: string;
   changedSources: string[];
-  /** Set by task-scoped callers (deliver): the same blocking issue already existed on the task base. */
+  /** Set by task-scoped callers (deliver, ci): the same issue already existed on the task base. */
   inherited?: boolean;
+}
+
+/**
+ * A recorded review whose context or bound sources changed afterwards. The
+ * review exists and was honest when written; what is out of date is the
+ * bookkeeping. These are advisory: reported with the command that clears them,
+ * never a verify / deliver / ci failure. A context that was never reviewed, a
+ * missing bound source, a changed authority, and a reviewed document that no
+ * longer exists (`target-missing`: there is nothing left for the review to be
+ * behind on) stay blocking.
+ */
+const STALE_REVIEW_CODES: ReadonlySet<ContextFreshnessCode> = new Set<ContextFreshnessCode>(["content-changed", "sources-changed"]);
+
+export function isStaleReview(issue: Pick<ContextFreshnessIssue, "code">): boolean {
+  return STALE_REVIEW_CODES.has(issue.code);
 }
 
 interface ContextSnapshot {
   key: string;
   kind: "knowledge" | "module";
   target: string;
+  /** Repo-relative path of the knowledge file or directory; null for a module, whose "document" is its manifest entry. */
+  targetPath: string | null;
   authority?: "derived" | "policy" | "review";
   contentHash: string;
   sources: Record<string, string>;
   legacyKey: string;
 }
+
+/** What hashPath gives for a path that is not there (or is neither a file nor a directory). */
+const MISSING = "(missing)";
 
 function inside(base: string, target: string): boolean {
   const rel = relative(base, target);
@@ -70,23 +91,30 @@ export function resolveKnowledgePath(repo: string, knowledge: Knowledge): string
 }
 
 function hashPath(absPath: string): string {
-  if (!existsSync(absPath)) return "(missing)";
+  if (!existsSync(absPath)) return MISSING;
   let stat;
   try {
     stat = statSync(absPath);
   } catch {
-    return "(missing)";
+    return MISSING;
   }
-  if (stat.isFile()) return hashFile(absPath) ?? "(missing)";
-  if (!stat.isDirectory()) return "(missing)";
+  if (stat.isFile()) return hashFile(absPath) ?? MISSING;
+  if (!stat.isDirectory()) return MISSING;
   const files = fg.sync("**/*", { cwd: absPath, onlyFiles: true, dot: true, followSymbolicLinks: false }).sort();
-  const entries = files.map((path) => [path, hashFile(join(absPath, path)) ?? "(missing)"]);
+  // A directory with nothing but directories below it holds no document, and Git keeps no empty
+  // directory: every fresh checkout sees it as gone. Counting it as missing here makes the local
+  // gates agree with CI. A symlink is an entry Git keeps, so a directory of links is not empty.
+  if (!files.length) {
+    const entries = fg.sync("**/*", { cwd: absPath, onlyFiles: false, dot: true, followSymbolicLinks: false, markDirectories: true });
+    if (entries.every((entry) => entry.endsWith("/"))) return MISSING;
+  }
+  const entries = files.map((path) => [path, hashFile(join(absPath, path)) ?? MISSING]);
   return sha256(JSON.stringify(entries));
 }
 
 function sourceHashes(repo: string, paths: string[]): Record<string, string> {
   const result: Record<string, string> = {};
-  for (const path of paths) result[path] = hashFile(join(repo, path)) ?? "(missing)";
+  for (const path of paths) result[path] = hashFile(join(repo, path)) ?? MISSING;
   return result;
 }
 
@@ -122,6 +150,7 @@ function contextSnapshots(repo: string, manifest: Manifest): ContextSnapshot[] {
       key: knowledgeKey(knowledge),
       kind: "knowledge",
       target: knowledge.path,
+      targetPath: knowledge.root === "repo" ? knowledge.path : `.agents/${knowledge.path}`,
       authority: knowledge.authority,
       contentHash: hashPath(resolveKnowledgePath(repo, knowledge)),
       sources: sourceHashes(repo, knowledge.binds ?? []),
@@ -135,6 +164,7 @@ function contextSnapshots(repo: string, manifest: Manifest): ContextSnapshot[] {
       key,
       kind: "module",
       target: module.name,
+      targetPath: null,
       authority: undefined,
       contentHash: moduleContentHash(module),
       sources: sourceHashes(repo, module.entry),
@@ -173,7 +203,7 @@ function changedSources(before: Record<string, string>, after: Record<string, st
 
 function missingSources(snapshot: ContextSnapshot): string[] {
   return Object.entries(snapshot.sources)
-    .filter(([, hash]) => hash === "(missing)")
+    .filter(([, hash]) => hash === MISSING)
     .map(([path]) => path)
     .sort();
 }
@@ -196,6 +226,21 @@ export function inspectContextFreshness(repo: string, manifest: Manifest): Conte
         code: "source-missing",
         reason: "绑定源文件缺失，不能把上下文视为已复核",
         changedSources: missing,
+      });
+      continue;
+    }
+    // The document a recorded review covers is gone. That is not a review that fell behind:
+    // nothing is left to compare it with, and a fresh review cannot be recorded either.
+    // Without a review the cases below already cover it (review-missing, or the legacy baseline).
+    if (review && snapshot.contentHash === MISSING) {
+      issues.push({
+        key: snapshot.key,
+        kind: snapshot.kind,
+        target: snapshot.target,
+        severity: "blocking",
+        code: "target-missing",
+        reason: "已复核的知识文档不存在；恢复该文档，或从 manifest 的 knowledge 里去掉这条登记",
+        changedSources: snapshot.targetPath ? [snapshot.targetPath] : [],
       });
       continue;
     }
@@ -231,9 +276,9 @@ export function inspectContextFreshness(repo: string, manifest: Manifest): Conte
           key: snapshot.key,
           kind: snapshot.kind,
           target: snapshot.target,
-          severity: "blocking",
+          severity: "advisory",
           code: "content-changed",
-          reason: "知识内容在复核后发生变化，必须重新记录复核",
+          reason: "知识内容在复核后发生变化",
           changedSources: sources,
         });
       } else if (sources.length) {
@@ -241,7 +286,7 @@ export function inspectContextFreshness(repo: string, manifest: Manifest): Conte
           key: snapshot.key,
           kind: snapshot.kind,
           target: snapshot.target,
-          severity: "blocking",
+          severity: "advisory",
           code: "sources-changed",
           reason: `绑定源文件在复核后发生变化（authority: ${snapshot.authority}）`,
           changedSources: sources,
@@ -250,8 +295,8 @@ export function inspectContextFreshness(repo: string, manifest: Manifest): Conte
       continue;
     }
 
-    // Once a legacy/module context has an explicit review, keep that review
-    // durable and blocking. Otherwise preserve the v0.2 advisory baseline.
+    // Once a legacy/module context has an explicit review, that review is what
+    // staleness is measured against. Otherwise preserve the v0.2 baseline.
     if (review) {
       const sources = changedSources(review.sources, snapshot.sources);
       if (review.contentHash !== snapshot.contentHash || sources.length) {
@@ -259,7 +304,7 @@ export function inspectContextFreshness(repo: string, manifest: Manifest): Conte
           key: snapshot.key,
           kind: snapshot.kind,
           target: snapshot.target,
-          severity: "blocking",
+          severity: "advisory",
           code: review.contentHash !== snapshot.contentHash ? "content-changed" : "sources-changed",
           reason: review.contentHash !== snapshot.contentHash ? "上下文内容在复核后发生变化" : "绑定源文件在复核后发生变化",
           changedSources: sources,
@@ -377,11 +422,12 @@ function contextReviewEvidence(state: HarnessState | null, issue: ContextFreshne
 }
 
 /**
- * Keys of blocking issues that a task did not introduce. A freshness verdict is
- * a pure function of the manifest declaration, the recorded review, and the
- * bytes of the knowledge target and bound sources. When none of those inputs
- * differs between the task base and the current tree, the same blocking issue
- * already existed on the base. Any doubt keeps the issue task-scoped.
+ * Keys of blocking and stale-review issues that a task did not introduce. A
+ * freshness verdict is a pure function of the manifest declaration, the
+ * recorded review, and the bytes of the knowledge target and bound sources.
+ * When none of those inputs differs between the task base and the current
+ * tree, the same issue already existed on the base. Any doubt keeps the issue
+ * task-scoped.
  */
 export function inheritedContextKeys(
   issues: readonly ContextFreshnessIssue[],
@@ -394,10 +440,13 @@ export function inheritedContextKeys(
   const changed = changedFiles.map(repoRelative);
   const touches = (path: string) => changed.some((file) => file === path || file.startsWith(`${path}/`));
   for (const issue of issues) {
-    if (issue.severity !== "blocking") continue;
+    if (issue.severity !== "blocking" && !isStaleReview(issue)) continue;
     if (contextDeclaration(current.manifest, issue.key) !== contextDeclaration(base.manifest, issue.key)) continue;
     if (contextReviewEvidence(current.state, issue) !== contextReviewEvidence(base.state, issue)) continue;
-    const paths = [...contextPaths(current.manifest, issue.key), ...issue.changedSources.map(repoRelative)];
+    // A missing target is decided by the declaration, the review and the target alone. A bound
+    // source the task edited does not make a deletion that predates the task this task's.
+    const targetOnly = issue.code === "target-missing" && issue.changedSources.length > 0;
+    const paths = [...(targetOnly ? [] : contextPaths(current.manifest, issue.key)), ...issue.changedSources.map(repoRelative)];
     if (paths.some(touches)) continue;
     inherited.add(issue.key);
   }
@@ -441,9 +490,10 @@ function knowledgeForPath(repo: string, manifest: Manifest, raw: string): Knowle
       return wanted === onDisk || (knowledge.root !== "repo" && wanted === declared);
     });
   if (matches.length === 1) return matches[0]!;
-  if (matches.length) throw new Error(`knowledge path 有歧义: ${raw}`);
+  if (matches.length) throw new UsageError(`knowledge path 有歧义: ${raw}`);
   const reviewable = (manifest.knowledge ?? []).filter((knowledge) => knowledge.binds?.length || knowledge.authority);
-  throw new Error(
+  // A selector that names nothing reviewable is a wrong command line, not a wrong repository.
+  throw new UsageError(
     `manifest 未声明 knowledge path: ${raw}` +
       (reviewable.length
         ? `；可复核的 knowledge.path: ${reviewable.map((knowledge) => knowledge.path).join(", ")}` +
@@ -457,17 +507,17 @@ function reviewSnapshot(repo: string, manifest: Manifest, snapshots: ContextSnap
   if (selector.path !== undefined) {
     const knowledge = knowledgeForPath(repo, manifest, selector.path);
     snapshot = snapshots.find((item) => item.key === knowledgeKey(knowledge));
-    if (!snapshot) throw new Error(`context 没有 binds/authority，无法记录复核: ${selector.path}`);
+    if (!snapshot) throw new UsageError(`context 没有 binds/authority，无法记录复核: ${selector.path}`);
   } else {
     snapshot = snapshots.find((item) => item.kind === "module" && item.target === selector.module);
     if (!snapshot) {
       const reviewable = snapshots.filter((item) => item.kind === "module").map((item) => item.target);
-      throw new Error(
+      throw new UsageError(
         `manifest 未声明可复核 module: ${selector.module}` + (reviewable.length ? `；可复核的 module: ${reviewable.join(", ")}` : ""),
       );
     }
   }
-  if (snapshot.contentHash === "(missing)") throw new Error(`context target missing: ${snapshot.target}`);
+  if (snapshot.contentHash === MISSING) throw new Error(`context target missing: ${snapshot.target}`);
   const missing = missingSources(snapshot);
   if (missing.length) throw new Error(`context source missing: ${missing.join(", ")}`);
   return snapshot;
@@ -482,9 +532,9 @@ export function recordContextReviews(repo: string, manifest: Manifest, opts: Rec
     ...(opts.paths ?? []).map((path) => ({ path })),
     ...(opts.modules ?? []).map((module) => ({ module })),
   ];
-  if (!selectors.length) throw new Error("record-context-review 需要至少一个 --path 或 --module");
+  if (!selectors.length) throw new UsageError("record-context-review 需要至少一个 --path 或 --module");
   const reason = opts.reason?.trim();
-  if (!reason) throw new Error("record-context-review requires a non-empty --reason");
+  if (!reason) throw new UsageError("record-context-review requires a non-empty --reason");
 
   const snapshots = contextSnapshots(repo, manifest);
   const chosen = new Map<string, ContextSnapshot>();
@@ -512,7 +562,7 @@ export function recordContextReviews(repo: string, manifest: Manifest, opts: Rec
 }
 
 export function recordContextReview(repo: string, manifest: Manifest, opts: RecordContextReviewOpts): ContextReviewRecord {
-  if (!!opts.path === !!opts.module) throw new Error("只能指定一个 --path 或 --module");
+  if (!!opts.path === !!opts.module) throw new UsageError("只能指定一个 --path 或 --module");
   return recordContextReviews(repo, manifest, {
     ...(opts.path ? { paths: [opts.path] } : { modules: [opts.module!] }),
     reason: opts.reason,

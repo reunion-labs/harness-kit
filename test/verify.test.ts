@@ -1,3 +1,4 @@
+import "./git-sandbox";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -342,7 +343,7 @@ function captureVerify(repo: string, opts: Parameters<typeof verifyCmd>[1]): { c
   }
 }
 
-test("a task base downgrades only inherited context drift; plain verify stays strict", () => {
+test("a task base says whose a stale review is; it fails verify with or without one no longer", () => {
   const repo = mkdtempSync(join(tmpdir(), "hk-verify-inherited-"));
   execFileSync("git", ["init", "-q"], { cwd: repo });
   write(repo, "src/api.ts", "export const route = '/v1';\n");
@@ -365,9 +366,12 @@ knowledge:
   write(repo, "src/api.ts", "export const route = '/v2';\n");
   gitCommit(repo, "mainline change without review");
 
-  const strict = captureVerify(repo, { recordManualEvidence: false });
-  assert.equal(strict.code, 1);
-  assert.equal(strict.body.context[0].inherited, undefined);
+  // Plain verify attributes nothing; a stale review is advisory there too.
+  const plain = captureVerify(repo, { recordManualEvidence: false });
+  assert.equal(plain.code, 0, JSON.stringify(plain.body.messages));
+  assert.equal(plain.body.context[0].inherited, undefined);
+  assert.deepEqual([plain.body.context[0].code, plain.body.context[0].severity], ["sources-changed", "advisory"]);
+  assert.ok(plain.body.messages.some((m: any) => m.level === "warn" && /advisory: the recorded review is out of date/.test(m.text)));
 
   const taskScoped = captureVerify(repo, { recordManualEvidence: false, contextBase: "HEAD" });
   assert.equal(taskScoped.code, 0, JSON.stringify(taskScoped.body.messages));
@@ -376,8 +380,40 @@ knowledge:
   assert.equal(taskScoped.body.context[0].code, "sources-changed");
   assert.ok(taskScoped.body.messages.some((m: any) => m.level === "warn" && /inherited: already stale on task base HEAD/.test(m.text)));
 
-  // The same drift introduced after the task base is the task's own failure.
+  // The same drift introduced after the task base is the task's own: still advisory, no longer inherited.
   const base = execFileSync("git", ["rev-parse", "HEAD~1"], { cwd: repo, encoding: "utf8" }).trim();
+  const own = captureVerify(repo, { recordManualEvidence: false, contextBase: base });
+  assert.equal(own.code, 0);
+  assert.equal(own.body.context[0].inherited, undefined);
+  assert.deepEqual([own.body.nextActions[0].id, own.body.nextActions[0].priority], ["record-context-reviews", "recommended"]);
+});
+
+test("a task base downgrades only inherited blocking context issues; plain verify stays strict", () => {
+  const repo = mkdtempSync(join(tmpdir(), "hk-verify-inherited-blocking-"));
+  execFileSync("git", ["init", "-q"], { cwd: repo });
+  write(repo, "engineering/api.md", "The route is /v1.\n");
+  const header = "spec: ai-harness/v0\nidentity: { name: context, summary: context fixture }\n";
+  write(repo, ".agents/manifest.yaml", header);
+  syncCmd(repo, { createEntry: true });
+  gitCommit(repo, "initial");
+  // An authority that nobody ever reviewed, committed on the mainline.
+  write(repo, ".agents/manifest.yaml", `${header}knowledge:\n  - root: repo\n    path: engineering/api.md\n    authority: derived\n`);
+  syncCmd(repo);
+  gitCommit(repo, "declared without a review");
+  write(repo, "README.md", "unrelated\n");
+  gitCommit(repo, "unrelated mainline commit");
+
+  const strict = captureVerify(repo, { recordManualEvidence: false });
+  assert.equal(strict.code, 1);
+  assert.deepEqual([strict.body.context[0].code, strict.body.context[0].severity, strict.body.context[0].inherited], ["review-missing", "blocking", undefined]);
+
+  const taskScoped = captureVerify(repo, { recordManualEvidence: false, contextBase: "HEAD" });
+  assert.equal(taskScoped.code, 0, JSON.stringify(taskScoped.body.messages));
+  assert.deepEqual([taskScoped.body.context[0].code, taskScoped.body.context[0].inherited], ["review-missing", true]);
+  assert.ok(taskScoped.body.messages.some((m: any) => m.level === "warn" && /inherited: already stale on task base HEAD/.test(m.text)));
+
+  // Declared after the task base, the missing review is the task's own failure.
+  const base = execFileSync("git", ["rev-parse", "HEAD~2"], { cwd: repo, encoding: "utf8" }).trim();
   assert.equal(captureVerify(repo, { recordManualEvidence: false, contextBase: base }).code, 1);
 });
 
@@ -415,15 +451,19 @@ modules:
   syncCmd(repo, { createEntry: true });
   recordContextReview(repo, loadManifest(repo), { path: "knowledge/api.md", reason: "checked" });
   recordContextReview(repo, loadManifest(repo), { module: "api", reason: "checked" });
-  // Even a comment-only edit to the bound entry file asks for a fresh review of both.
+  // Even a comment-only edit to the bound entry file makes both reviews stale.
+  // That is advisory: verify passes, and one recommended action reviews both.
   write(repo, "src/api.ts", "// handlers\nexport const route = '/v1';\n");
   const stale = runVerify(repo);
-  assert.equal(stale.status, 1);
+  assert.equal(stale.status, 0);
   const review = stale.body.nextActions.find((action: any) => action.id === "record-context-reviews");
-  assert.equal(review?.priority, "required");
+  assert.equal(review?.priority, "recommended");
+  assert.equal(stale.body.nextActions.some((action: any) => action.priority === "required"), false);
   assert.match(review.reason, /changed sources: src\/api\.ts/);
   assert.match(review.commands[0], /record-context-review --repo \. --path knowledge\/api\.md --module api --reason/);
-  assert.doesNotMatch(runVerifyText(repo).stdout, /nothing required now/);
+  const staleText = runVerifyText(repo).stdout;
+  assert.match(staleText, /nothing required now/);
+  assert.match(staleText, /to clear: re-review, then `.*record-context-review --repo \. --path knowledge\/api\.md --module api --reason/);
 
   // A failure that no review can clear still gets a required action.
   recordContextReview(repo, loadManifest(repo), { path: "knowledge/api.md", reason: "checked" });

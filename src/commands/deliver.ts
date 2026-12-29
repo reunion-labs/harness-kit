@@ -13,11 +13,13 @@ import {
   ACCEPT_CONTRACT_ACTION_ID,
   contextFreshnessActions,
   contextReviewSelector,
+  isTargetMissing,
   reviewClearsIssue,
+  STALE_REVIEW_NOTE,
   type HarnessNextAction,
 } from "../guidance";
 import { repoHarnessInvocation } from "../harness-cli";
-import type { ContextFreshnessIssue } from "../state";
+import { isStaleReview, type ContextFreshnessIssue } from "../state";
 import { err, info, ok, warn } from "../util";
 import { runChecksCmd, type RunChecksReport } from "./run-checks";
 import { verifyCmd, type VerifyReport } from "./verify";
@@ -50,8 +52,10 @@ export interface DeliverReport {
   runChecks?: RunChecksReport | null;
   verifyPassed: boolean;
   stamp: DeliveryStamp;
-  /** Blocking context-freshness issues that already existed on the task base: reported, never blocking. */
+  /** Context-freshness issues that already existed on the task base: reported, never blocking. */
   inheritedContext: ContextFreshnessIssue[];
+  /** Reviews this change left out of date (content-changed / sources-changed): advisory, never blocking. */
+  staleContext: ContextFreshnessIssue[];
   /** Present when the requested directory has no manifest of its own. */
   harnessTargets?: { enclosing: string | null; nested: string[] };
   errors: string[];
@@ -113,7 +117,12 @@ function nextActions(
     next.push(
       `re-review stale context, then: ${cli} record-context-review --repo . ${reviewable.map(contextReviewSelector).join(" ")} --reason "<what you re-checked>"`,
     );
-  for (const issue of stale.filter((item) => !reviewClearsIssue(item))) next.push(`fix ${issue.key} in .agents/manifest.yaml: ${issue.reason}`);
+  for (const issue of stale.filter((item) => !reviewClearsIssue(item)))
+    next.push(
+      isTargetMissing(issue)
+        ? `restore ${issue.changedSources.join(", ") || issue.target}, or remove the knowledge entry \`path: ${issue.target}\` from .agents/manifest.yaml and run sync: ${issue.reason}`
+        : `fix ${issue.key} in .agents/manifest.yaml: ${issue.reason}`,
+    );
   if (report) {
     for (const failure of report.failed.slice(0, 5)) {
       next.push(`fix failing check "${failure.id}": ${failure.cmd}`);
@@ -148,6 +157,14 @@ function inheritedContextActions(issues: ContextFreshnessIssue[], base: string, 
       commands: [],
       completion: "verify reports no context freshness issue for this item.",
     };
+    if (isTargetMissing(issue)) {
+      action.title = `Restore the missing context document, or remove its registration: ${issue.target}`;
+      action.reason =
+        `${issue.reason}${changed}. It was already missing on task base ${base}, so it does not block this delivery. ` +
+        "In a dedicated Harness-maintenance change, restore the file, or delete its entry from knowledge in .agents/manifest.yaml and run sync; there is no document left to review.";
+      if (issue.changedSources.length) action.commands.push(`git log -n 5 --oneline -- ${issue.changedSources.map(shellArg).join(" ")}`);
+      return action;
+    }
     if (issue.code === "source-missing") {
       action.title = `Fix missing bound sources: ${issue.target}`;
       action.reason += ` Update its binds/entry in .agents/manifest.yaml first; a review cannot be recorded against missing sources.`;
@@ -224,6 +241,13 @@ function reportHuman(report: DeliverReport, cli: string): void {
       info(`       ${issue.key}: ${issue.reason}${changed}`);
     }
   }
+  if (report.staleContext.length) {
+    warn(`context review: ${report.staleContext.length} stale item(s) — ${STALE_REVIEW_NOTE}:`);
+    for (const issue of report.staleContext) {
+      const changed = issue.changedSources.length ? ` -> ${issue.changedSources.join(", ")}` : "";
+      info(`       ${issue.key}: ${issue.reason}${changed}`);
+    }
+  }
   for (const message of report.errors) err(message);
   info("");
   if (report.status === "accepted") ok("deliver: ACCEPTED — task stamp is valid for this fingerprint");
@@ -233,7 +257,13 @@ function reportHuman(report: DeliverReport, cli: string): void {
     info("\nNEXT");
     for (const step of report.next) info(`  - ${step}`);
   }
-  const maintenance = report.nextActions.filter((action) => action.priority === "recommended");
+  const recommended = report.nextActions.filter((action) => action.priority === "recommended");
+  const advisory = recommended.filter((action) => action.when !== "harness-maintenance");
+  if (advisory.length) {
+    info("\nRECOMMENDED (advisory; does not change this result)");
+    printActions(advisory);
+  }
+  const maintenance = recommended.filter((action) => action.when === "harness-maintenance");
   if (maintenance.length) {
     info("\nMAINTENANCE (recommended; keep out of this task's diff unless the task is Harness maintenance)");
     printActions(maintenance);
@@ -266,6 +296,7 @@ function unadoptedReport(repo: string, opts: DeliverOpts, targets: HarnessTarget
     verifyPassed: false,
     stamp: { status: "missing", found: false, stale: false, valid: false, reason: "no Harness manifest in this directory" },
     inheritedContext: [],
+    staleContext: [],
     harnessTargets: { enclosing: targets.enclosing, nested: targets.nested },
   };
 
@@ -385,6 +416,7 @@ export function deliverCmd(repo: string, opts: DeliverOpts = {}): number {
     else errors.push("verify failed");
   }
   const inheritedContext = (verifyReport?.context ?? []).filter((issue) => issue.inherited);
+  const staleContext = (verifyReport?.context ?? []).filter((issue) => isStaleReview(issue) && !issue.inherited);
 
   let fingerprintError = "";
   if (runReport?.fingerprint) {
@@ -441,6 +473,7 @@ export function deliverCmd(repo: string, opts: DeliverOpts = {}): number {
     verifyPassed,
     stamp,
     inheritedContext,
+    staleContext,
     errors,
     next: nextActions(status, runReport, cli, verifyReport?.context ?? [], contractDrift),
     nextActions: actions,

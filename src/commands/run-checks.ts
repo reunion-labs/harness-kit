@@ -1,3 +1,4 @@
+import { EVIDENCE_STATE_UNAVAILABLE, MANIFEST_INVALID, VALIDATION_SESSION_INVALID, VALIDATION_SESSION_NOT_FOUND } from "../report-text";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -279,9 +280,9 @@ export function runChecksCmd(repo: string, opts: RunChecksOpts): number {
     try {
       session = readValidationSession(repo, opts.session);
     } catch (error) {
-      errors.push(`validation session invalid: ${(error as Error).message}`);
+      errors.push(`${VALIDATION_SESSION_INVALID}: ${(error as Error).message}`);
     }
-    if (!session) errors.push(`validation session not found: ${opts.session}`);
+    if (!session) errors.push(`${VALIDATION_SESSION_NOT_FOUND}: ${opts.session}`);
     else {
       base = session.baseSha ?? EMPTY_TREE_BASE;
       mode = "exact";
@@ -302,10 +303,10 @@ export function runChecksCmd(repo: string, opts: RunChecksOpts): number {
   try {
     manifest = loadManifest(repo);
   } catch (error) {
-    errors.push(`manifest-invalid: ${(error as Error).message}`);
+    errors.push(`${MANIFEST_INVALID}: ${(error as Error).message}`);
   }
   const manifestErrors = manifest ? validateManifest(manifest).filter((issue) => issue.level === "error") : [];
-  errors.push(...manifestErrors.map((issue) => `manifest-invalid: ${issue.msg}`));
+  errors.push(...manifestErrors.map((issue) => `${MANIFEST_INVALID}: ${issue.msg}`));
 
   let plan = emptyPlan(changes.files);
   if (manifest && !manifestErrors.length && changes.fingerprint) {
@@ -342,7 +343,7 @@ export function runChecksCmd(repo: string, opts: RunChecksOpts): number {
     try {
       session = manualValidationSession(repo, changes.resolvedBase, changes.fingerprint);
     } catch (error) {
-      errors.push(`evidence state unavailable: ${(error as Error).message}`);
+      errors.push(`${EVIDENCE_STATE_UNAVAILABLE}: ${(error as Error).message}`);
     }
   }
 

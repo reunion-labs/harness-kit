@@ -1,3 +1,4 @@
+import "./git-sandbox";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
@@ -16,7 +17,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { inspectManagedFiles, writeManagedFiles } from "../src/managed-files";
+import { inspectManagedFiles, removeManagedFile, writeManagedFiles } from "../src/managed-files";
 
 function fixture(prefix = "hk-managed-"): string {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -254,4 +255,31 @@ test("a target that appears after preflight is preserved instead of overwritten 
 
   assert.equal(readFileSync(target, "utf8"), "concurrent owner\n");
   assert.deepEqual(transactionArtifacts(repo), []);
+});
+
+test("removeManagedFile deletes exactly the bytes that were inspected, and nothing through a link or out of the repository", () => {
+  const repo = fixture("hk-managed-remove-");
+  mkdirSync(join(repo, "config"));
+  writeFileSync(join(repo, "config/own.json"), "{}\n");
+  removeManagedFile(repo, "config/own.json", "{}\n");
+  assert.equal(existsSync(join(repo, "config/own.json")), false);
+  assert.deepEqual(readdirSync(join(repo, "config")), [], "no transaction artifact is left beside it");
+
+  // Different bytes than the caller looked at: somebody wrote in between, so nothing is deleted.
+  writeFileSync(join(repo, "config/changed.json"), '{"theirs": true}\n');
+  assert.throws(() => removeManagedFile(repo, "config/changed.json", "{}\n"), /config\/changed\.json changed after it was inspected; not removed/);
+  assert.equal(readFileSync(join(repo, "config/changed.json"), "utf8"), '{"theirs": true}\n');
+  assert.throws(() => removeManagedFile(repo, "config/missing.json", "{}\n"), /changed after it was inspected; not removed/);
+
+  // A symlink is never followed or removed, even when its target holds the expected bytes.
+  const outside = fixture("hk-managed-remove-outside-");
+  writeFileSync(join(outside, "target.json"), "{}\n");
+  symlinkSync(join(outside, "target.json"), join(repo, "config/link.json"));
+  assert.throws(() => removeManagedFile(repo, "config/link.json", "{}\n"), /unsafe symlink/);
+  assert.equal(readFileSync(join(outside, "target.json"), "utf8"), "{}\n");
+  assert.equal(lstatSync(join(repo, "config/link.json")).isSymbolicLink(), true);
+  assert.throws(() => removeManagedFile(repo, "../escape.json", "{}\n"), /escapes repository/);
+  mkdirSync(join(repo, "config/dir.json"));
+  assert.throws(() => removeManagedFile(repo, "config/dir.json", "{}\n"), /is a directory/);
+  assert.deepEqual(transactionArtifacts(join(repo, "config")), []);
 });

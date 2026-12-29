@@ -100,9 +100,9 @@ harness-kit deliver --repo .      # 影响面检查 + verify + stamp
 - **没有**：降级为**当前工作区 git diff（相对 HEAD）**，对这些文件跑测
 - **干净工作区**：`no-change`（不假装验过历史 commit）
 - **复杂任务允许长跑**：`deliver` 不用 7 分钟总预算卡死测试
-- **继承的知识过期不算本任务的失败**：主干上有人改了被 `binds` 的文件（比如 bump 依赖改了 `package.json`）却没复核，这类过期在任务 base 上就已存在。只要本任务没碰该知识的输入（绑定源、知识文档本身、manifest 里的声明、`.harness-state.json` 里的复核记录），`deliver` 就把它列为继承项（文本输出的 `context freshness ... already stale on task base`，JSON 的 `inheritedContext`），照常 `accepted`，并在 MAINTENANCE / `nextActions` 里给出精确的 `record-context-review --path|--module ...` 刷新命令，留给维护者处理。独立运行的 `verify` 仍是严格门禁，适合放在 CI 里，在引入过期的那次提交就拦下。
+- **继承的知识过期不算本任务的失败**：主干上有人改了被 `binds` 的文件（比如 bump 依赖改了 `package.json`）却没复核，这类过期在任务 base 上就已存在。只要本任务没碰该知识的输入（绑定源、知识文档本身、manifest 里的声明、`.harness-state.json` 里的复核记录），`deliver` 就把它列为继承项（文本输出的 `context freshness ... already stale on task base`，JSON 的 `inheritedContext`），照常 `accepted`，并在 MAINTENANCE / `nextActions` 里给出精确的 `record-context-review --path|--module ...` 刷新命令，留给维护者处理（继承项是文档已被删掉时，给的是恢复文档或去掉登记，归属只看文档路径有没有被本任务动过）。独立运行的 `verify` 不做这种归属：拦截类的问题（见下一条）在那里一律失败，复核过期在哪里都只是提示。
 - **task 记录可能来自更早的任务**：它会跨会话留在 Git admin dir。`deliver` 打印它由哪个会话或 `task-start` 写下（JSON `task`），记录超过 7 天或 base 不是 HEAD 的祖先时给出警告（`taskWarnings`）；开始新任务前先 `task-start`。
-- **知识过期给出可执行的下一步**：本任务让 context 过期时，`deliver` / `verify` 的 NEXT ACTIONS 是一条 required 的 `record-context-review --path ... --module ...` 命令，列出全部待复核项，不会再显示 `nothing required now`。
+- **复核过期只提示，不拦**：本任务改了某份知识或它绑定的源文件，原来的复核就过期了（`content-changed` / `sources-changed`）。`verify` 把它打成 WARN 并写明不影响结论，`deliver` 照常 `accepted`，`ci` 照常通过；NEXT ACTIONS 里给出一条 recommended 的 `record-context-review --path ... --module ...` 命令，列出全部待复核项，记录后提示消失。仍然会拦的是“复核不成立”的几类：声明了 `authority` 却从没复核过（`review-missing`）、绑定的源文件不存在（`source-missing`）、已复核的知识文档本身被删掉了（`target-missing`）、复核之后改了 `authority`（`authority-changed`），以及已复核的 knowledge 被去掉 `binds` / `authority`（`orphan-review`）；它们的 NEXT ACTIONS 仍是 required。文档被删掉时的下一步是恢复文档，或从 manifest 里去掉这条登记，不是记录复核。
 - **不归任何模块的代码改动，也要有测试结果（0.10.1 起）**：`git diff --check` 只看空白字符。改动不属于任何 `modules[].owns/tests`、又不只是文档或仓库元数据（`*.md`、`LICENSE`、`.gitignore` 这类），而选出的检查只有空白检查时，`deliver` 会再跑 `capabilities.test`（输出里 reason 是 `untested`），测试失败就是 `needs-work`。仓库没有可自动运行的 `test` 时，改动里有代码就不会说 ACCEPTED，而是给出 blocking 的 `no-behavior-check`，写明该在 manifest 里声明什么；只改纯文本、数据或配置（`*.txt`、`*.json`、`*.yaml`、`.prettierrc` 这类）照常 ACCEPTED，输出里多一行 WARN，写明只做了空白检查、没有跑过任何测试。认不出是什么的文件（`Makefile`、没有扩展名的脚本）按代码算。刚接入、还没写 `modules[]` 的仓库和 `no_match: [diff_check]` 的老 manifest 都按这条判，manifest 不用改；模块已经声明了 checks 的改动、只改文档的改动，结果和以前一样。
 - **改了登记的对外接口，下一步是一条 accept-contract 命令**：契约快照漂移时重跑不会变绿。`deliver` / `verify` 的 NEXT 直接给出 `accept-contract --repo . --id <id>`（确认是有意变更就执行它，不是就恢复接口），执行后再跑 `deliver`。
 - **未接入的仓库**：目录下没有 `.agents/manifest.yaml` 时，`deliver` 返回 `not-adopted`（退出码 3，JSON `status: "not-adopted"`、`adopted: false`），提示按仓库自身规范验收，不再给出“修完重跑”的误导。如果当前目录在某个 Harness target 之内，会提示到 target 根目录重跑；如果改动落在嵌套 target 里，会列出这些 target 的 deliver 命令。
@@ -182,7 +182,8 @@ GitHub Actions 和 GitLab CI 的最小配置见 [`examples/ci/`](examples/ci/)�
 | `harness-kit doctor [--details]` | 体检：完整性 / 路径引用 / 影响面 glob 零命中（逐个 owns / tests glob）/ 漂移 / 新鲜度 / 体量预算（150 行；仓库内容 500 词，固定的 Working agreement 等不计，汉字 / 假名每字算半个词）/ 手写文档里落后于 lock 的钉版本命令；默认折叠无需马上处理的边界 |
 | `harness-kit verify [--json] [--details]` | 门禁：跑不变量 + 契约 + 漂移，给出分类后的下一步；失败非 0 退出 |
 | `harness-kit accept-contract` | 有意变更接口后，记录新的契约指纹为基线 |
-| `harness-kit install-hooks` | 可选装原生 Git hooks；共享 worktree、自定义/全局路径或第三方 hook 时安全拒绝 |
+| `harness-kit install-hooks` | 不带 `--git` / `--stop` 时装的是**原生 Git hooks**（`pre-commit`、`pre-push`），不是会话门禁；共享 worktree、自定义/全局路径或第三方 hook 时安全拒绝 |
+| `harness-kit install-hooks --remove [--stop] [--git] [--agents ...]` | 卸载 harness-kit 自己装的 hook，别人的条目和文件逐字节不动；可重复执行。见[完全退出](#完全退出) |
 | `harness-kit install-hooks --stop --agents <client>` | 只给实际使用的客户端装生命周期门禁：会话开始记基线；结束时如果这次对话改了工作区，默认要求当前改动有 accepted deliver 戳（execute 模式改为重跑 `run-checks` + `verify`）；没改动的对话不拦，同一份改动只拦一次。每次 Stop 都留 lifecycle 证据 |
 | `harness-kit install-hooks --stop --agents codex --allow-user-dispatcher` | Codex linked-worktree fallback：保留已有用户 Hook，安装一个惰性分发器并只登记当前 worktree |
 | `harness-kit plan-checks` | 只看本次改动会影响哪些模块、该跑什么、还有哪些验证缺口 |
@@ -202,6 +203,8 @@ GitHub Actions 和 GitLab CI 的最小配置见 [`examples/ci/`](examples/ci/)�
 - **RECOMMENDED**：自动化覆盖可以继续改善，只在首次接入或专门维护 Harness 时处理，不扩大普通业务任务。
 - **INFORMATIONAL**：发布、真实网络、生产上传、后台服务等只在相关任务中验证，不是失败，也不需要平时逐条处理。
 
+所有带 `--json` 的命令，stdout 都只输出一个 JSON 文档（失败和命令抛错时也是），给人看的文本走 stderr。文档顶层带统一的 `result`：`outcome`（`passed` / `failed` / `not-adopted` / `usage-error` / `error`，同一种情况在所有命令里取值相同）、`exitCode`（进程退出码，各命令沿用原来的取值）、`command`、`version`、`ok`、`summary`。脚本要跨命令判断结果时看 `result.outcome`，不要比较退出码；完整定义和各命令退出码对照表见 `SPEC-v0.md` §7.1。
+
 默认文本只展开当前必须处理的动作；`--details` 展开全部声明，`--json` 提供 `gapDetails`、`gapSummary` 和 `nextActions` 给 Agent 稳定执行。`verify: OK` 表示声明的确定性门禁已通过；只有同时显示 `Harness readiness: READY`，才表示 Lifecycle Hook 等初始化收尾也已完成。
 
 首次接管是一个窄状态机，不靠 Agent 记住长说明：`init` 保存将被接管的旧入口 → `prepare-adoption` 在仓外收集原地 guidance、规则落点并生成候选 → 独立 Agent 盲审 → `record-adoption-audit` 绑定报告 → 带 candidate/receipt 的 `sync --adopt-existing` 才能写真实入口。盲审者在 bundle 的 `landing/` 里就能核对每条旧规则迁到了哪里，不需要另附副本。manifest、旧入口、snapshot/index、嵌套入口/显式引用文档、unresolved 清单、落点、`.agents/` 外的接入改动、候选文件或审计报告任一变化，旧回执立即失效；所以 `accept-contract` 和 `record-context-review` 要在 prepare 之前完成。裸 `--adopt-existing` 直接报错，没有旧入口的仓库也要走同一个回执检查，普通 `sync` 在这类仓库上会拒绝写首个入口。
@@ -219,6 +222,16 @@ GitHub Actions 和 GitLab CI 的最小配置见 [`examples/ci/`](examples/ci/)�
 - **检查根本没跑**：命令不存在、被标成后台任务/有副作用、Git base 无效或 manifest 写坏，都算 `not-verified`，不会再用“跳过”冒充成功。
 
 项目接入时，由 Agent 根据模块风险提议策略，人来 review：默认只是提醒；公共接口、核心逻辑等关键模块再设为强制。已有真实 E2E 的用户可见边界应把 manifest 升到 `ai-harness/v1` 后声明为 gate；这样只认识 v0 的旧 CLI 会拒绝，而不会静默忽略。没有真实 runner 或用例时，必须把具体人工旅程持久化为 `invariants[].manual: true` 并从相关模块 playbook/pitfall 指向它，不能只在聊天里留一句 GAP，更不能编造命令或空 glob。每次结果会落到当前 worktree 的私有 Git 状态里，`harness-kit evidence` 随时可查。只有“没补测试 / 模块暂时没测试 / 必需范围未映射”这三类覆盖缺口可豁免；检查没跑、配置写坏、gate 边界失效、Git 对比失败等系统问题不能绕过。豁免只对当前代码指纹有效，代码一变就失效。
+
+**客户端支持状态**（0.11.0 起）。事实来源是 `src/agent-support.ts`，`install-hooks --help` 和这张表都从它来：
+
+| 客户端 | 状态 | 含义 |
+| --- | --- | --- |
+| Claude Code | 完整支持 | 会话门禁按它开发和维护 |
+| Cursor | 冻结 | 代码保留、行为不变；只修会坏的和安全相关的问题，不加新功能 |
+| Codex | 冻结 | 代码保留、行为不变；只修会坏的和安全相关的问题，不加新功能 |
+
+给 Cursor 或 Codex 安装会话 hook 时，输出里会有一行提示它们已冻结，不影响退出码。冻结不等于卸不掉：`install-hooks --remove` 对三个客户端都能用。
 
 注意：客户端显示“hook 已安装”不等于它真的执行过。`doctor` / `verify --json` 的 Hook 状态会区分：有效配置齐全但尚无新会话证据是 `CONFIGURED`；最近一个 hook 会话的门禁证据有效（execute 模式下 Stop 自己跑的两道门，或 thin 模式下 Stop 接受的 deliver 戳），并且 SessionStart 绑定的完整有效配置指纹仍与现场完全一致，才是 `ACTIVE`；runner 缺失或钉的是旧版本（升级后要重跑 `install-hooks`）、配置残缺、配置/override/分发器/登记改变、证据没通过、最近一次 thin Stop 拦截或以 `loop-exit` 未经验证放行，都是 `DEGRADED`。之后再改文件不会让 ACTIVE 降级。`evidence` JSON 的 `hookActive` 使用同一配置绑定；交付证据本身仍可能有效，但它不会继续替另一版 Hook 配置背书。Codex linked worktree 必须显式使用 `--allow-user-dispatcher`；Cursor 的部分 headless/cloud surface 仍可能不触发生命周期 hooks，CLI 不会伪造成功。
 
@@ -298,6 +311,37 @@ ln -sf "$(npm root -g)/@erzhe/harness-kit/skills/erzhe-harness-init" ~/.claude/s
 
 ---
 
+## 完全退出
+
+不想再用 harness-kit 时按下面的顺序做。只删 `.agents/` 不够：客户端配置里的 Stop hook 还在，会继续拦；Codex 的用户级分发器也还留在用户目录里。
+
+1. **卸载 hook**。在仓库根目录运行，有多个 worktree 时每个各跑一次：
+
+   ```bash
+   npx -y @erzhe/harness-kit@<lock 里的版本> install-hooks --repo . --remove
+   ```
+
+   它只拿掉 harness-kit 自己装的东西，并逐项列出删了什么、留了什么和原因、本来就没有什么。再跑一次会报告没有要卸的，退出码 0。有 harness-kit 的东西没能卸掉时退出码是 1。
+   - **范围**：`--remove --stop` 只卸会话 hook，可以再用 `--agents` 限定客户端；`--remove --git` 只卸原生 Git hook；只写 `--remove` 时两类都卸。`--agents` 必须和 `--stop` 一起用：`--remove --agents claude` 不带 `--stop` 会报错并且什么都不删。
+   - **会话 hook**：在 `.claude/settings.json`、`.cursor/hooks.json`、`.codex/hooks.json` 里只删 harness-kit 的条目，旧版本写的写法也认得。别人的 hook 和其他配置键逐字节保留，连缩进都不动。文件里没有别的内容了，就删掉这个文件。配置里任何位置有重名键（例如两个 `hooks`）时整份文件不编辑：里面有 harness-kit 的条目就报错退出 1，请先手工改好再重跑。
+   - **`.codex/config.toml`**：只删 harness-kit 加了标记的那行 `hooks = true`。`.codex/hooks.json` 里还有别人的 hook 时保留这一行并说明原因；没有标记的 `hooks` 设置不动。`[features]` 表头会留下，因为分不清它是不是原来就有的；空表不起任何作用，可以手动删。
+   - **runner** `.agents/hooks/harness-agent-hook.sh`：带 harness-kit 标记，并且已经没有任何客户端配置引用它时才删。
+   - **原生 Git hook**：只删带 harness-kit 标记的 `pre-commit` / `pre-push`，别人的 hook 不动。hooks 目录被多个 worktree 共用时，卸载影响所有 worktree，要加 `--allow-shared-git-hooks`，和安装时一样。`.git/hooks` 是软链接、真实路径不在本仓库的 Git 目录之内时（指到别处的公共目录，或指到工作区里的 `.githooks`），也按共用处理，同样要加这个开关。
+2. **删掉流水线里的门禁**：调用 `harness-kit … ci` 的那个 job，也就是 manifest 的 `validation.ci_configs` 里登记的文件（例如 `.github/workflows/harness.yml`，或 `.gitlab-ci.yml` 里的那个 job）。
+3. **删掉仓库里的 Harness 文件**：`.agents/`，以及生成的 `AGENTS.md` 和 `CLAUDE.md`。接入时被接管的旧入口文件保存在 `.agents/adoption/legacy/`（例如 `AGENTS.md.pre-harness`），需要的话删之前先取回。
+4. **可选：删掉本机状态**。它们不影响任何行为：
+   - 仓库 Git 管理目录里的任务记录、交付戳和会话证据：`rm -rf "$(git rev-parse --absolute-git-dir)/harness-kit"`；
+   - CLI 缓存 `${XDG_CACHE_HOME:-~/.cache}/harness-kit/`，所有仓库共用。
+
+**Codex 用户目录**（`CODEX_HOME`，默认 `~/.codex`）里只有一种情况会有 harness-kit 的东西：在 linked worktree 里用 `--allow-user-dispatcher` 装过 Codex 的 hook。
+
+- `--remove` 默认**不写**用户目录，只取消当前 worktree 的登记。登记文件在这个 worktree 自己的 Git 管理目录里；没有登记，分发器对这个 worktree 什么都不做。
+- 这时用户目录里**会留下**：分发器程序 `harness-kit/codex-linked-dispatch-v1.cjs`，和用户级 `hooks.json` 里 harness-kit 的两组条目。它们由这个用户登记过的所有 worktree 共用。
+- 要一并删掉，加上安装时用的同一个确认参数：`install-hooks --repo . --remove --stop --agents codex --allow-user-dispatcher`。用户级 `hooks.json` 里别人的条目同样逐字节保留。
+  - 同一个仓库还有别的 worktree 登记着时，它会保留分发器并列出是哪些。那个 worktree 已经不在了的话，先 `git worktree prune`。
+  - 登记没有集中的清单，所以**别的仓库**登记的 worktree 它看不到。删掉分发器后，那些 worktree 在 Codex 下不再运行 harness-kit 的 hook，需要的话在那边重新 `install-hooks`。
+- `~/.claude` 和 `~/.cursor`：harness-kit 从不写入，也就不会留下东西。
+
 ## 开发
 
 ```bash
@@ -307,6 +351,12 @@ pnpm test               # node:test + tsx
 pnpm build              # esbuild → dist/harness-kit.cjs
 pnpm exec tsx src/cli.ts verify --repo .   # 自托管验证
 ```
+
+Pull request 和推到 `main` 时，`.github/workflows/ci.yml` 在 Node.js 18 和 24 上跑 typecheck、test、build，再用刚构建出的 CLI 对这次改动跑本仓的 `ci`。
+
+- 测试不读本机的 git 设置：每个测试文件先导入 `test/git-sandbox.ts`，测试里的 git 调用和它启动的子进程都使用测试自己的 `HOME`、git 配置和模板目录。
+- 命令、参数、默认值有变化时，`test/cli-surface.test.ts` 会失败，并给出更新 `cli-interface` 快照的命令。
+- 下游流水线直接调用的 `ci`、`plan-checks`、`--version`，其参数、退出码和 `--json` 字段由 `test/downstream-contract.test.ts` 固定；调用方式取自 `examples/ci/`。
 
 ## 文档
 

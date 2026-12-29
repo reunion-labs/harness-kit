@@ -1,3 +1,4 @@
+import "./git-sandbox";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -7,6 +8,7 @@ import { dirname, join } from "node:path";
 import pkg from "../package.json";
 import { cacheRunningCli, hookCliCacheDir, hookCliCachePath } from "../src/cli-cache";
 import { installHooksCmd } from "../src/commands/install-hooks";
+import { GIT_SANDBOX, gitSandboxEnv } from "./git-sandbox";
 
 function scratch(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -87,7 +89,8 @@ function hostEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
   }
   const bin = scratch("hk-cache-npx-");
   writeFileSync(join(bin, "npx"), `#!/bin/sh\ncat >/dev/null\nprintf '{"from":"npx"}\\n'\n`, { mode: 0o755 });
-  return { HOME: scratch("hk-cache-home-"), PATH: `${bin}:${tools}`, TMPDIR: tmpdir(), ...extra };
+  // Built from nothing rather than from process.env, so it has to bring the git sandbox along; HOME stays this case's own.
+  return { ...gitSandboxEnv({ PATH: `${bin}:${tools}`, TMPDIR: tmpdir() }, GIT_SANDBOX), HOME: scratch("hk-cache-home-"), ...extra };
 }
 
 function hookedRepo(): string {

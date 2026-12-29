@@ -34,7 +34,9 @@ harness-kit deliver --repo .
 
 **没有 `accepted`（或干净 `no-change`）就不要说做完了。**
 
-`accepted` 同时打印 `context freshness: ... already stale on task base`（JSON `inheritedContext`）时：这些知识过期在任务 base 上就已存在、本任务没碰它们的输入，所以不阻塞本任务。MAINTENANCE 段给出精确的 `record-context-review` 命令，留给维护者或专门的 Harness 维护任务，不要把刷新塞进业务 diff。本任务改了绑定源、知识文档、manifest 声明或复核记录时，过期仍算本任务的，照常 `needs-work`：NEXT ACTIONS 给出一条 required 的 `record-context-review --path ... --module ...` 命令，列出全部待复核项。先对照改动重读这些文档和模块卡，需要时原地修正，再运行它；只改了注释也要这样做。
+`accepted` 同时打印 `context freshness: ... already stale on task base`（JSON `inheritedContext`）时：这些知识过期在任务 base 上就已存在、本任务没碰它们的输入，所以不阻塞本任务。MAINTENANCE 段给出精确的 `record-context-review` 命令（文档在 base 上就已被删掉的，给的是恢复文档或去掉登记），留给维护者或专门的 Harness 维护任务，不要把刷新塞进业务 diff。本任务改了绑定源或知识文档，让原来的复核过期（`content-changed` / `sources-changed`）时：这只是提示，`deliver` 照常 `accepted`，输出里有一行 `context review: N stale item(s) — advisory ...`（JSON `staleContext`），RECOMMENDED 段给出一条 `record-context-review --path ... --module ...` 命令，列出全部待复核项。它是 recommended：手头的改动确实改变了这些文档或模块卡描述的事实时，对照改动重读、需要时原地修正，再运行它；没有重读就不要运行，留着提示比记一条没做过的复核好。
+
+仍然会让 `deliver` 停在 `needs-work` 的是“复核不成立”的几类：声明了 `authority` 却从没复核过、绑定的源文件不存在、已复核的知识文档本身被删掉了、复核之后改了 `authority`、已复核的 knowledge 被去掉 `binds` / `authority`。文档被删掉时不要去记录复核（记不了）：恢复文档，或者从 manifest 里去掉这条登记再 `sync`。这时 NEXT ACTIONS 给出 required 的动作（记录复核、恢复文档或去掉登记，或先修 manifest 里的声明），照做再重跑。
 
 ## 改动范围怎么定
 

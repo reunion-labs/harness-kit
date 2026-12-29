@@ -27,6 +27,19 @@ export function writeText(absPath: string, content: string): void {
   writeFileSync(absPath, content);
 }
 
+/**
+ * The command line itself is wrong (a missing or contradictory option, a value
+ * outside what the option accepts): nothing was run. Thrown like any other
+ * error, so messages and exit codes stay what they were; `--json` reports it
+ * as outcome `usage-error` (src/command-result.ts).
+ */
+export class UsageError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "UsageError";
+  }
+}
+
 // ASCII-only status output (no emoji / box-drawing).
 export const ok = (m: string) => console.log(`  OK   ${m}`);
 export const err = (m: string) => console.log(`  ERR  ${m}`);

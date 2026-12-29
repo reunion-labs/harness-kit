@@ -1,3 +1,4 @@
+import "./git-sandbox";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -214,10 +215,10 @@ test("deliver accepts a task whose base already had stale context and lists it a
   ]);
   assert.equal(json.nextActions.filter((action: any) => action.priority === "required").length, 0);
 
-  // Plain verify stays the strict CI gate: the inherited staleness still fails there.
-  const strict = captureJson(() => verifyCmd(repo, { json: true, recordManualEvidence: false }));
-  assert.equal(strict.code, 1);
-  assert.ok(strict.json.context.some((issue: any) => issue.key === POLICY_KEY && !issue.inherited));
+  // Plain verify has no task base to attribute to; a stale review is advisory there as well.
+  const plain = captureJson(() => verifyCmd(repo, { json: true, recordManualEvidence: false }));
+  assert.equal(plain.code, 0);
+  assert.ok(plain.json.context.some((issue: any) => issue.key === POLICY_KEY && !issue.inherited && issue.severity === "advisory"));
 });
 
 test("the CI gate judges a change the way deliver does, from the same base, without deliver's local state", () => {
@@ -248,28 +249,28 @@ test("the CI gate judges a change the way deliver does, from the same base, with
   }
 });
 
-test("deliver keeps staleness the task introduced blocking while still separating the inherited part", () => {
+test("deliver accepts a change that leaves its own review stale, and still separates the inherited part", () => {
   const repo = staleBaseFixture();
   startTaskRecord({ repo });
   write(repo, "src/core.ts", "export const value = 2;\n");
   write(repo, "test/core.test.ts", "// covers 2\n");
 
   const { code, json } = captureJson(() => deliverCmd(repo, { json: true }));
-  assert.equal(code, 1, JSON.stringify(json, null, 2));
-  assert.equal(json.status, "needs-work");
-  assert.equal(json.verifyPassed, false);
-  assert.ok(json.errors.some((message: string) => message.includes(CORE_KEY)), json.errors.join("\n"));
+  assert.equal(code, 0, JSON.stringify(json, null, 2));
+  assert.equal(json.status, "accepted");
+  assert.equal(json.verifyPassed, true);
+  assert.deepEqual(json.errors, []);
+  assert.deepEqual(json.staleContext.map((issue: any) => [issue.key, issue.code, issue.severity]), [[CORE_KEY, "sources-changed", "advisory"]]);
   assert.deepEqual(json.inheritedContext.map((issue: any) => issue.key), [POLICY_KEY]);
-  assert.equal(json.nextActions[0].id, "fix-delivery-failures");
-  assert.deepEqual(json.nextActions[0].commands, ["npx -y @erzhe/harness-kit@1.2.3 deliver --repo ."]);
-  assert.ok(json.next.includes("re-run: npx -y @erzhe/harness-kit@1.2.3 deliver --repo ."));
+  assert.equal(json.nextActions.some((action: any) => action.priority === "required"), false);
+  assert.deepEqual(json.next, []);
 
-  // Touching the stale bound source makes that staleness the task's own work too.
+  // Touching the stale bound source makes that staleness the task's own too: advisory, not inherited.
   write(repo, "package.json", '{ "name": "fixture", "version": "1.0.2" }\n');
   const touched = captureJson(() => deliverCmd(repo, { json: true }));
-  assert.equal(touched.json.status, "needs-work");
+  assert.equal(touched.json.status, "accepted");
   assert.deepEqual(touched.json.inheritedContext, []);
-  assert.ok(touched.json.errors.some((message: string) => message.includes(POLICY_KEY)));
+  assert.deepEqual(touched.json.staleContext.map((issue: any) => issue.key).sort(), [CORE_KEY, POLICY_KEY].sort());
 });
 
 test("recording the task's own review keeps other inherited staleness non-blocking (worktree scope)", () => {
@@ -425,21 +426,82 @@ test("evidence text always closes with the hook proof line, also without any hoo
   assert.match(text, /hook proof \(hookActive\): no/);
 });
 
-test("deliver names the review its own stale context needs, not only re-run deliver", () => {
+test("deliver names the review its own context needs: recommended for a stale one, required for a missing one", () => {
   const repo = staleBaseFixture();
   startTaskRecord({ repo });
   write(repo, "src/core.ts", "export const value = 2;\n");
   write(repo, "test/core.test.ts", "// covers 2\n");
   const { json } = captureJson(() => deliverCmd(repo, { json: true }));
-  assert.equal(json.status, "needs-work");
+  assert.equal(json.status, "accepted");
   const review = json.nextActions.find((action: any) => action.id === "record-context-reviews");
-  assert.equal(review.priority, "required");
+  assert.equal(review.priority, "recommended");
   assert.deepEqual(review.commands, [
     'npx -y @erzhe/harness-kit@1.2.3 record-context-review --repo . --path knowledge/core.md --reason "<what you re-checked>"',
   ]);
-  assert.ok(json.next.some((step: string) => /record-context-review --repo \. --path knowledge\/core\.md/.test(step)), json.next.join("\n"));
-  // The inherited item stays maintenance, outside the required review.
+  // The inherited item stays maintenance, outside this review.
   assert.doesNotMatch(review.commands[0], /policy/);
+
+  // The task declares an authority and never reviews it: that still blocks, with the command in both lists.
+  write(repo, ".agents/knowledge/rules.md", "# Rules\n");
+  const manifestPath = join(repo, ".agents/manifest.yaml");
+  writeFileSync(manifestPath, readFileSync(manifestPath, "utf8").replace("knowledge:\n", "knowledge:\n  - path: knowledge/rules.md\n    authority: policy\n"));
+  syncCmd(repo);
+  const blocked = captureJson(() => deliverCmd(repo, { json: true }));
+  assert.equal(blocked.code, 1);
+  assert.equal(blocked.json.status, "needs-work");
+  // The same action twice: required for the review that is missing, recommended for the one that is stale.
+  const required = blocked.json.nextActions.find((action: any) => action.id === "record-context-reviews" && action.priority === "required");
+  assert.deepEqual(blocked.json.nextActions.filter((action: any) => action.id === "record-context-reviews").map((action: any) => action.priority), ["required", "recommended"]);
+  assert.deepEqual(required.commands, [
+    'npx -y @erzhe/harness-kit@1.2.3 record-context-review --repo . --path knowledge/rules.md --reason "<what you re-checked>"',
+  ]);
+  assert.ok(blocked.json.next.some((step: string) => /record-context-review --repo \. --path knowledge\/rules\.md/.test(step)), blocked.json.next.join("\n"));
+  assert.ok(blocked.json.errors.some((message: string) => message.includes("knowledge:agents:knowledge/rules.md")));
+});
+
+test("deliver stops on a reviewed document the task deleted, and tells people to restore it or drop the registration", () => {
+  const repo = staleBaseFixture();
+  startTaskRecord({ repo });
+  execFileSync("git", ["rm", "-q", ".agents/knowledge/core.md"], { cwd: repo });
+
+  const { code, json } = captureJson(() => deliverCmd(repo, { json: true }));
+  assert.equal(code, 1);
+  assert.equal(json.status, "needs-work");
+  assert.deepEqual(json.staleContext, []);
+  assert.ok(
+    json.next.includes(
+      "restore .agents/knowledge/core.md, or remove the knowledge entry `path: knowledge/core.md` from .agents/manifest.yaml and run sync: 已复核的知识文档不存在；恢复该文档，或从 manifest 的 knowledge 里去掉这条登记",
+    ),
+    json.next.join("\n"),
+  );
+  assert.equal(json.nextActions.find((action: any) => action.id === "restore-context-targets").priority, "required");
+  // Nothing sends anyone to record a review of this document: there is none to review.
+  assert.doesNotMatch(JSON.stringify([json.next, json.nextActions]), /record-context-review[^"]*core\.md/);
+
+  const text = spawnSync(TSX, [CLI, "deliver", "--repo", repo], { encoding: "utf8" });
+  assert.equal(text.status, 1);
+  assert.match(text.stdout, /deliver: NEEDS-WORK/);
+  assert.match(text.stdout, /^NEXT\n  - restore \.agents\/knowledge\/core\.md, or remove the knowledge entry `path: knowledge\/core\.md` from \.agents\/manifest\.yaml and run sync: /m);
+  assert.doesNotMatch(text.stdout, /record-context-review[^\n]*core\.md/);
+});
+
+test("a document that was already gone on the task base is maintenance, worded as a missing document and not as a review to refresh", () => {
+  const repo = staleBaseFixture();
+  execFileSync("git", ["rm", "-q", ".agents/knowledge/core.md"], { cwd: repo });
+  commit(repo, "mainline deleted a reviewed document");
+  const { baseSha } = startTaskRecord({ repo });
+  // src/core.ts is a bound source of the deleted document. Editing it does not make the deletion this task's:
+  // whether the document exists does not depend on what its sources say.
+  write(repo, "src/core.ts", "export const value = 2;\n");
+  write(repo, "test/core.test.ts", "// covers 2\n");
+
+  const { code, json } = captureJson(() => deliverCmd(repo, { json: true }));
+  assert.deepEqual([code, json.status], [0, "accepted"], JSON.stringify(json.errors));
+  const action = json.nextActions.find((item: any) => item.id === `refresh-inherited-context:${CORE_KEY}`);
+  assert.equal(action.title, "Restore the missing context document, or remove its registration: knowledge/core.md");
+  assert.deepEqual(action.commands, ["git log -n 5 --oneline -- .agents/knowledge/core.md"]);
+  assert.ok(action.reason.includes(`It was already missing on task base ${baseSha}, so it does not block this delivery.`), action.reason);
+  assert.doesNotMatch(action.reason, /Refresh it|already stale/);
 });
 
 test("deliver shows where its task record came from and warns when it may belong to an earlier task", () => {

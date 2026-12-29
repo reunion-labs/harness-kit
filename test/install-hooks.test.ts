@@ -1,3 +1,4 @@
+import "./git-sandbox";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
@@ -395,6 +396,25 @@ test("Codex linked-worktree ACTIVE binds the dispatcher but ignores unrelated us
     if (previous === undefined) delete process.env.CODEX_HOME;
     else process.env.CODEX_HOME = previous;
   }
+});
+
+test("installing session hooks for a frozen client says so; for Claude Code it does not, and nothing else changes", () => {
+  const notice = /WARN (.*): support is frozen at its current behavior \(fixes for breakage and security only, no new features\); Claude Code is the fully supported client/;
+  const claude = captureOutput(() => installHooksCmd(freshRepo(), { stop: true, agents: ["claude"] }));
+  assert.equal(claude.code, 0);
+  assert.doesNotMatch(claude.output, /frozen/);
+
+  for (const [agents, named] of [[["cursor"], "Cursor"], [["codex"], "Codex"], [["claude", "cursor", "codex"], "Cursor, Codex"]] as const) {
+    const dir = freshRepo();
+    const result = captureOutput(() => installHooksCmd(dir, { stop: true, agents: [...agents] }));
+    assert.equal(result.code, 0, result.output);
+    assert.equal(notice.exec(result.output)?.[1], named, result.output);
+    // Frozen is a statement, not a refusal: the hooks are installed as before.
+    for (const agent of agents) assert.match(result.output, new RegExp(`OK   ${agent}: installed (SessionStart \\+ Stop|sessionStart \\+ stop) hooks`));
+  }
+  // The default set of clients is still all three.
+  const all = captureOutput(() => installHooksCmd(freshRepo(), { stop: true }));
+  assert.equal(notice.exec(all.output)?.[1], "Cursor, Codex");
 });
 
 test("install-hooks --stop writes a pinned shared runner + SessionStart/Stop hooks per agent tool", () => {

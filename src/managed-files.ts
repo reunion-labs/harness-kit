@@ -333,6 +333,39 @@ function siblingArtifact(path: string, role: "tmp" | "backup"): string {
   return join(dirname(path), `.${basename(path)}.harness-kit-${process.pid}-${randomUUID()}.${role}`);
 }
 
+/**
+ * Delete one regular file, but only the bytes the caller inspected. The file is
+ * renamed aside first: the rename takes the inode that was checked, so content
+ * another writer puts at the path afterwards is never the content deleted. A
+ * symlink, a directory, a path outside `repo` or different bytes are refused,
+ * as writeManagedFiles refuses them.
+ */
+export function removeManagedFile(repo: string, relativePath: string, expectedContent: string): void {
+  const { targets } = preflightTargets(repo, [[relativePath, expectedContent]]);
+  const target = targets[0]!;
+  if (target.kind !== "regular" || target.currentContent !== expectedContent)
+    throw new Error(`${relativePath} changed after it was inspected; not removed`);
+  const aside = siblingArtifact(target.absolutePath, "backup");
+  renameSync(target.absolutePath, aside);
+  let same = false;
+  try {
+    same = sameIdentity(identityOf(lstatSync(aside)), target.identity) && readFileSync(aside, "utf8") === expectedContent;
+  } catch {
+    same = false;
+  }
+  if (!same) {
+    try {
+      // No-replace: whatever now sits at the path wins, and the moved file stays beside it.
+      linkSync(aside, target.absolutePath);
+      unlinkSync(aside);
+    } catch {
+      throw new Error(`${relativePath} changed while it was being removed; its previous content is kept at ${aside}`);
+    }
+    throw new Error(`${relativePath} changed while it was being removed; not removed`);
+  }
+  unlinkSync(aside);
+}
+
 function writeExclusive(path: string, content: string | Buffer, mode: number): void {
   const fd = openSync(
     path,

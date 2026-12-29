@@ -10,6 +10,8 @@ import {
   buildHarnessGuidance,
   contextFreshnessActions,
   contractDriftActions,
+  recordReviewCommand,
+  STALE_REVIEW_NOTE,
   type HarnessNextAction,
   type VerificationGapDetail,
   type VerificationGapSummary,
@@ -19,7 +21,8 @@ import { inspectAgentHookStatus, type AgentHookStatus } from "../hook-status";
 import { loadManifest, validateManifest, type Contract, type Manifest } from "../manifest";
 import { inspectManagedFiles } from "../managed-files";
 import { renderTargets } from "../render";
-import { inspectContextFreshness, type ContextFreshnessIssue } from "../state";
+import { UNEXPECTED_VERIFY_FAILURE } from "../report-text";
+import { inspectContextFreshness, isStaleReview, type ContextFreshnessIssue } from "../state";
 import { markManualVerifyResult } from "../validation-state";
 import { err, info, ok, warn } from "../util";
 import { inspectValidationGateHealth } from "../validation-gates";
@@ -31,9 +34,10 @@ export interface VerifyOpts {
   json?: boolean;
   details?: boolean;
   /**
-   * Task base (deliver / execute-mode Stop only). Blocking context-freshness
-   * issues whose inputs this task did not touch are reported as inherited
-   * maintenance instead of failures. Plain `verify` stays strict.
+   * Task base (deliver / ci / execute-mode Stop only). Blocking and stale-review
+   * context-freshness issues whose inputs this task did not touch are reported
+   * as inherited maintenance; a blocking one then no longer fails. Plain
+   * `verify` attributes nothing: every blocking issue fails there.
    */
   contextBase?: string;
   /** Start check and snapshot commands without the host's system and global git config (ci --isolate-check-git-config). */
@@ -264,21 +268,28 @@ function verifyInternal(repo: string, opts: VerifyOpts): number {
         emit("warn", `cannot compare context freshness with task base ${opts.contextBase}; treating it as task-scoped (${(error as Error).message})`);
       }
     }
+    const stale: ContextFreshnessIssue[] = [];
     for (const issue of issues) {
       const changed = issue.changedSources.length ? ` -> ${issue.changedSources.join(", ")}` : "";
       const message = `${issue.key}: ${issue.reason}${changed}`;
-      if (issue.severity === "blocking" && inherited.has(issue.key)) {
+      if (inherited.has(issue.key)) {
         context.push({ ...issue, inherited: true });
         emit("warn", `${message} (inherited: already stale on task base ${opts.contextBase}; not introduced by this task)`);
       } else if (issue.severity === "blocking") {
         context.push(issue);
         failures++;
         emit("error", message);
+      } else if (isStaleReview(issue)) {
+        // The review was recorded and has gone out of date: said, with the command that clears it, and never counted.
+        context.push(issue);
+        stale.push(issue);
+        emit("warn", `${message} (${STALE_REVIEW_NOTE})`);
       } else {
         context.push(issue);
         emit("warn", message);
       }
     }
+    if (stale.length) emit("info", `       to clear: re-review, then \`${recordReviewCommand(stale, cli)}\``);
   } catch (error) {
     failures++;
     emit("error", `context freshness state is unreadable: ${(error as Error).message}`);
@@ -471,7 +482,7 @@ export function verifyCmd(repo: string, opts: VerifyOpts = {}): number {
   try {
     return verifyInternal(repo, opts);
   } catch (error) {
-    const message = `unexpected verification failure: ${(error as Error).message}`;
+    const message = `${UNEXPECTED_VERIFY_FAILURE}: ${(error as Error).message}`;
     try {
       if (opts.recordManualEvidence !== false) markManualVerifyResult(repo, false);
     } catch {

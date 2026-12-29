@@ -1,3 +1,4 @@
+import "./git-sandbox";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -480,6 +481,41 @@ test("a base-less diff check passes in CI without checking anything, and ci says
   assert.equal(real.code, 1, real.stdout);
   assert.deepEqual(real.body.checks.map((check: any) => [check.id, check.status]), [["test", "passed"], ["diff_check", "failed"]]);
   assert.deepEqual(real.body.warnings, []);
+});
+
+test("a context review the change left stale is a warning of the report, not a failed gate", () => {
+  const manifest = `${MANIFEST}knowledge:\n  - path: knowledge/core.md\n    authority: derived\n    binds: [src/core.ts]\n`;
+  const { dir } = origin(manifest, { ".agents/knowledge/core.md": "value is a number\n" });
+  // The review is recorded on main, before the feature branch is checked out.
+  git(dir, ["checkout", "-q", "feature"]);
+  const reviewed = spawnSync(TSX, [CLI, "record-context-review", "--repo", dir, "--path", "knowledge/core.md", "--reason", "fixture review"], { encoding: "utf8", env: cleanEnv() });
+  assert.equal(reviewed.status, 0, reviewed.stdout + reviewed.stderr);
+  commit(dir, "review the knowledge on the feature branch");
+  const repo = checkout(dir, false);
+  // The pull request then changes the bound source and does not re-review.
+  write(repo, "src/core.ts", "export const value = 9;\n");
+  write(repo, "test/core.test.ts", "// covers 9\n");
+  commit(repo, "change the bound source");
+  const base = git(repo, ["rev-parse", "HEAD~1"]);
+
+  const { code, body, stdout } = ci(repo, ["--base", base]);
+  assert.equal(code, 0, stdout);
+  assert.deepEqual({ status: body.status, verifyPassed: body.verifyPassed }, { status: "passed", verifyPassed: true });
+  assert.deepEqual(body.verify.context.map((issue: any) => [issue.key, issue.code, issue.severity]), [["knowledge:agents:knowledge/core.md", "sources-changed", "advisory"]]);
+  assert.equal(body.warnings.length, 1);
+  assert.match(body.warnings[0], /^context review is stale: knowledge:agents:knowledge\/core\.md: .* -> src\/core\.ts \(advisory: the recorded review is out of date; this does not change the result\)$/);
+  const text = spawnSync(TSX, [CLI, "ci", "--repo", repo, "--base", base], { cwd: repo, encoding: "utf8", env: cleanEnv() });
+  assert.equal(text.status, 0, text.stdout);
+  assert.match(text.stdout, /WARN context review is stale: knowledge:agents:knowledge\/core\.md/);
+  assert.match(text.stdout, /OK {3}ci: PASSED/);
+
+  // A bound source that is gone is not a stale review: the gate fails.
+  git(repo, ["rm", "-q", "src/core.ts"]);
+  commit(repo, "remove the bound source");
+  const missing = ci(repo, ["--base", base]);
+  assert.equal(missing.code, 1, missing.stdout);
+  assert.equal(missing.body.verifyPassed, false);
+  assert.deepEqual(missing.body.warnings, []);
 });
 
 test("a declared CI config is a Harness path in the gate it configures", () => {

@@ -1,3 +1,4 @@
+import "./git-sandbox";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -63,11 +64,59 @@ test("the repository impact map records lock-pinned commands and task-scoped del
   assert.ok(render?.must_know?.some((note) => /harness\.lock\.json 钉住的 npx 调用/.test(note)));
 
   const delivery = manifest.modules?.find((item) => item.name === "delivery");
-  assert.ok(delivery?.pitfalls?.some((pitfall) => /继承的 context 过期.*独立 verify 仍严格/.test(pitfall)));
+  assert.ok(delivery?.pitfalls?.some((pitfall) => /继承的 context 问题.*独立 verify 不做归属/.test(pitfall)));
+  assert.ok(delivery?.pitfalls?.some((pitfall) => /本任务造成的复核过期不让 deliver 变 needs-work/.test(pitfall)));
   assert.ok(delivery?.pitfalls?.some((pitfall) => /not-adopted（exit 3）/.test(pitfall)));
 
   const freshness = manifest.modules?.find((item) => item.name === "context-freshness");
   assert.ok(freshness?.pitfalls?.some((pitfall) => /inheritedContextKeys 拿不准就保持 task-scoped/.test(pitfall)));
+  assert.ok(freshness?.must_know?.some((note) => /复核过期（content-changed \/ sources-changed）只提示/.test(note)));
+  assert.ok(freshness?.must_know?.some((note) => /review-missing、source-missing、target-missing、authority-changed、orphan-review/.test(note)));
+});
+
+test("the impact map and SPEC record what the review of 0.11.0 corrected", () => {
+  const manifest = loadManifest(REPO);
+  const module = (name: string) => manifest.modules?.find((item) => item.name === name);
+  const spec = readFileSync(join(REPO, "SPEC-v0.md"), "utf8");
+
+  // A reviewed document that was deleted is its own blocking code, not a stale review.
+  const freshness = module("context-freshness");
+  assert.ok(freshness?.must_know?.some((note) => /target-missing：已有复核、但被复核的知识文档不存在了.*不进 isStaleReview.*restore-context-targets.*不能让人去记录复核/.test(note)));
+  assert.ok(freshness?.pitfalls?.some((pitfall) => /给某个 code 降级之前先列出它覆盖的每一种状态/.test(pitfall)));
+  const route = manifest.routing?.find((item) => item.dont_assume?.some((note) => /复核过期（content-changed \/ sources-changed）只提示/.test(note)));
+  assert.ok(route?.dont_assume?.some((note) => /仍然拦的是 review-missing \/ source-missing \/ target-missing \/ authority-changed \/ orphan-review/.test(note)));
+  assert.match(spec, /\| `target-missing` \| [^|]+ \| `blocking` \| 失败 \|/);
+  assert.match(spec, /`restore-context-targets`/);
+
+  // Removal looks for two members of one name before it decides anything.
+  const hooks = module("agent-hooks");
+  assert.ok(hooks?.pitfalls?.some((pitfall) => /重名键要在决定删什么之前、对整份文件检查（findDuplicateJsonMember）/.test(pitfall)));
+  assert.ok(hooks?.pitfalls?.some((pitfall) => /--remove 带 --agents 而没有 --stop 是用法错误.*hooks 目录链接到仓库 Git 目录之外时，卸载按共用处理/.test(pitfall)));
+
+  // The texts an outcome is decided from are shared, and an unusable manifest is failed everywhere.
+  const cli = module("cli");
+  assert.ok(cli?.owns?.includes("src/report-text.ts"));
+  assert.ok(cli?.pitfalls?.some((pitfall) => /src\/report-text\.ts.*共用同一个常量/.test(pitfall)));
+  assert.ok(cli?.pitfalls?.some((pitfall) => /manifest 无效在每个命令里都是 failed.*抛错时不分辨是不是它引起的/.test(pitfall)));
+});
+
+test("the repository impact map records how hooks are removed and which clients are frozen", () => {
+  const manifest = loadManifest(REPO);
+  const hooks = manifest.modules?.find((item) => item.name === "agent-hooks");
+  for (const file of ["src/commands/remove-hooks.ts", "src/hook-removal.ts", "src/json-splice.ts", "src/agent-support.ts"]) assert.ok(hooks?.owns?.includes(file), file);
+  assert.ok(hooks?.tests?.includes("test/remove-hooks.test.ts"));
+  // 0.11.0: one statement of the support status, and a way out.
+  assert.ok(hooks?.must_know?.some((note) => /客户端支持状态只写在 src\/agent-support\.ts：Claude Code 完整支持；Cursor、Codex 冻结/.test(note)));
+  assert.ok(hooks?.must_know?.some((note) => /install-hooks 不带 --git \/ --stop 时装的是原生 Git hooks/.test(note)));
+  assert.ok(hooks?.pitfalls?.some((pitfall) => /冻结的客户端不加功能也不改行为/.test(pitfall)));
+  assert.ok(hooks?.pitfalls?.some((pitfall) => /客户端配置按 JSON 文本剪除.*逐字节保留/.test(pitfall)));
+  assert.ok(hooks?.pitfalls?.some((pitfall) => /--remove 默认不写 CODEX_HOME.*必须带 --allow-user-dispatcher/.test(pitfall)));
+  assert.ok(hooks?.pitfalls?.some((pitfall) => /拿不准是不是自己的就保留/.test(pitfall)));
+
+  const route = manifest.routing?.find((item) => item.when === "改 Agent Hook 的安装 / 卸载 / 客户端支持状态");
+  assert.ok(route?.read?.includes("src/commands/remove-hooks.ts"));
+  assert.ok(route?.dont_assume?.some((note) => /绝不在测试或手工试跑里碰真实的用户目录/.test(note)));
+  assert.ok(route?.dont_assume?.some((note) => /install-hooks 没有 --json.*带 --json 的命令仍是 12 个/.test(note)));
 });
 
 test("the repository impact map records lifecycle proof, landing evidence, and pinned onboarding decisions", () => {

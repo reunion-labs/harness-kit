@@ -3,14 +3,14 @@ import picomatch from "picomatch";
 import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { capabilitiesWithoutDiffBase, diffCheckWithoutBaseMessage } from "../diff-check";
-import { buildHarnessGuidance, contextFreshnessActions } from "../guidance";
+import { buildHarnessGuidance, contextFreshnessActions, recordReviewCommand, STALE_REVIEW_NOTE } from "../guidance";
 import { lockedHarnessVersion, repoHarnessInvocation } from "../harness-cli";
 import { inspectAgentHookStatus } from "../hook-status";
 import { loadManifest, validateManifest, type Manifest } from "../manifest";
 import { inspectManagedFiles } from "../managed-files";
 import { noBehaviorCheckWarning } from "../planner";
 import { agentsMdSize, renderTargets } from "../render";
-import { inspectContextFreshness, readState, resolveKnowledgePath, type ContextFreshnessIssue } from "../state";
+import { inspectContextFreshness, isStaleReview, readState, resolveKnowledgePath, type ContextFreshnessIssue } from "../state";
 import { isHarnessGenerated } from "../adoption";
 import { err, info, ok, readText, warn } from "../util";
 import { inspectValidationGateHealth } from "../validation-gates";
@@ -248,8 +248,10 @@ export function doctorCmd(repo: string, opts: DoctorOpts = {}): number {
       if (issue.severity === "blocking") {
         err(message);
         problems++;
-      } else warn(message);
+      } else warn(isStaleReview(issue) ? `${message} (${STALE_REVIEW_NOTE})` : message);
     }
+    const stale = freshness.filter(isStaleReview);
+    if (stale.length) info(`       to clear: re-review, then \`${recordReviewCommand(stale, cli)}\``);
     if (!freshness.length) ok("no knowledge drift");
   }
 

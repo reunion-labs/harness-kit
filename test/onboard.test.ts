@@ -1,3 +1,4 @@
+import "./git-sandbox";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -226,6 +227,30 @@ test("onboard and check-loop cover the 0.8.2 fixes", () => {
   assert.match(loop, /`evidence` 顶层的 `agent` 写谁跑了最近一次 deliver/);
   assert.match(loop, /`record\.kind: agent-deliver`/);
   assert.doesNotMatch(loop, /顶层的 `agent: manual` 只说明/);
+});
+
+test("onboard and check-loop say a stale review is advisory, and which review problems still block", () => {
+  const loop = captureStdout(checkLoopCmd).out;
+  assert.match(loop, /让原来的复核过期（`content-changed` \/ `sources-changed`）时：这只是提示，`deliver` 照常 `accepted`/);
+  assert.match(loop, /JSON `staleContext`/);
+  assert.match(loop, /它是 recommended/);
+  assert.match(loop, /仍然会让 `deliver` 停在 `needs-work` 的是“复核不成立”的几类/);
+  // What it said while a stale review still failed the gate.
+  assert.doesNotMatch(loop, /过期仍算本任务的，照常 `needs-work`/);
+  const { out } = captureStdout(onboardCmd);
+  assert.match(out, /复核过期（知识或绑定源在复核后变了）只是提示，这条命令是 recommended，不影响 verify \/ deliver \/ ci 的结论/);
+  assert.match(out, /从没复核过的 `authority`、缺失的绑定源、改过的 `authority` 仍然是 required/);
+  // A reviewed document that was deleted blocks too, and the step is not "record the review".
+  assert.match(out, /已复核的知识文档被删掉也会失败，下一步是恢复文档或去掉这条登记，不是记录复核/);
+  assert.match(loop, /已复核的知识文档本身被删掉了/);
+  assert.match(loop, /文档被删掉时不要去记录复核（记不了）：恢复文档，或者从 manifest 里去掉这条登记再 `sync`/);
+});
+
+test("onboard states which clients are frozen, what plain install-hooks installs, and how to take the hooks out", () => {
+  const { out } = captureStdout(onboardCmd);
+  assert.match(out, /支持状态：Claude Code 完整支持；Cursor 和 Codex 已冻结（代码保留、行为不变，只修会坏的和安全相关的问题，不加新功能）/);
+  assert.match(out, /不带 `--stop` 的 `install-hooks` 装的是原生 Git hooks，不是会话门禁/);
+  assert.match(out, /要卸载时用 `install-hooks --repo \. --remove`：只拿掉 harness-kit 自己装的条目和文件，可以重复执行/);
 });
 
 test("onboard and check-loop place the CI gate after the local loop", () => {

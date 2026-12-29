@@ -1,3 +1,4 @@
+import "./git-sandbox";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -30,8 +31,9 @@ test("ci is the public CI merge gate with explicit base controls", () => {
   // Exit 1 is reserved for a failed change; a malformed call is a configuration error.
   assert.equal(spawnSync(TSX, [CLI, "ci", "--unknown-flag"], { encoding: "utf8" }).status, 2);
   assert.equal(spawnSync(TSX, [CLI, "ci", "--base"], { encoding: "utf8" }).status, 2);
-  const snapshot = readFileSync(new URL("../scripts/cli-interface-snapshot.mjs", import.meta.url), "utf8");
-  assert.match(snapshot, /"ci",/, "the cli-interface contract covers ci");
+  // The contract's sections come from the commander definitions (test/cli-surface.test.ts), not from a list.
+  const snapshot = readFileSync(new URL("../.agents/contracts/cli-interface.snapshot", import.meta.url), "utf8");
+  assert.match(snapshot, /^## ci\nUsage: harness-kit ci \[options\]$/m, "the cli-interface contract covers ci");
 });
 
 test("deliver and task-start are public finish-gate commands", () => {
@@ -199,6 +201,11 @@ test("hook and onboarding help describe the default thin Stop and the pinned ver
   assert.equal(install.status, 0);
   assert.match(install.stdout, /Stop requires an\s+accepted deliver stamp/);
   assert.doesNotMatch(install.stdout, /run-checks \+ verify\s+gate/);
+
+  // What runs without a selector, how to take the hooks out again, and which clients are frozen.
+  assert.match(install.stdout, /--git +native Git hooks \(pre-commit, pre-push\); what\s+install-hooks installs when neither --git nor --stop\s+is given/);
+  assert.match(install.stdout, /--remove +remove what harness-kit installed instead of\s+installing: session hooks with --stop, native Git\s+hooks with --git, both with neither\./);
+  assert.match(install.stdout, /Claude Code: fully supported\. Cursor, Codex: frozen\s+\(fixes for breakage and security only, no new\s+features\)/);
 
   const onboard = spawnSync(TSX, [CLI, "onboard", "--help"], { encoding: "utf8" });
   assert.equal(onboard.status, 0);

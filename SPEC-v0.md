@@ -217,7 +217,7 @@ generate:
 6. **AGENTS.md 体量预算**：生成的 `AGENTS.md` 超过 150 行，或**仓库内容**超过 500 词时告警。仓库内容指 manifest 渲染出的部分（标题、summary、Scope、Dependencies、Commands、Contracts、Invariants）；固定的生成头、Working agreement（控制在 240 词以内，有测试守护）和 Knowledge & maps 指引在所有仓库都一样，不计入。词数口径与语言无关：汉字和假名没有空格分词，每个字符算半个词（约两个字对应一个英文词）；其余文本按空白切分，只计含字母或数字的 token（Markdown 列表符、`##`、`|` 不算）；谚文本身用空格分词，照常切分；中英文之间加不加空格结果相同。超出时 doctor 按段列出最大的几段。渐进式披露——入口只指路，细节放 `.agents/` 按需加载。不变量在 AGENTS.md 里带 id（`` `id`: rule [enforced|checked|manual] ``）；上下游两条以上时逐条一行，只有一条时保持 `Upstream: x` 行内。
 7. **Agent Hook 状态**：`CONFIGURED` = 至少一个客户端的有效 SessionStart/Stop 路径完整但尚无当前 Stop 证据；普通 worktree 的有效路径是项目 runner + client config，Codex linked-worktree 还必须包含精确用户入口、版本化分发器和当前 worktree 私有登记。`ACTIVE` = 最近一个非手动 session 的门禁 evidence 在 Stop 接受时通过了两道门（execute 模式是 Stop 自己跑的 `run-checks + verify`，默认 thin 模式是 Stop 接受并绑定的 deliver 戳），且 SessionStart 绑定的完整有效配置指纹仍与现场完全相同。之后再改文件只让这份证据“覆盖的是更早的改动”（`lifecycle.evidenceCurrent: false`），不让状态降级：Hook 已被证明在这版配置下执行过，新改动由下一次 Stop 单独判定。`DEGRADED` = 任一组成缺失或改变（包括合法的本地 CLI override 改值、runner 钉的版本落后于当前 CLI），或 evidence 没通过，或最近一次 thin Stop 因没有匹配的戳而拦截，或最近一次 Stop 以 `loop-exit` 未经验证放行。`evidence.hookActive` 使用同一配置绑定，不能让旧证据替另一版配置背书；无关的第三方用户 Hook 不进入该指纹。状态是可见告警，不冒充 repo 代码门禁。
 
-`harness-kit verify`（本地/CI 均可用的确定性门禁；MR / PR 的 CI 用 `ci`，它在同一 base 上把 run-checks 和 verify 一起跑）= 所有 `invariants` 的 `enforcement`/`check` + `contracts` 的 `check`/`snapshot` + "生成物无漂移" + 显式 authority 的 context freshness + 声明的 CI 配置（`validation.ci_configs` 每个文件都存在，且至少一个仍有 `harness-kit … ci` 调用，这是文本匹配，允许 workflow 把调用委托给一个也声明了的脚本）。任一 blocking 项失败即 fail。`--json` 必须只向 stdout 输出一个 `ai-harness/verify-report/v1` 文档，包含 `ok/failures/manifestErrors/context/hooks/gaps/messages`；即使 matcher、contract baseline 或 hook 配置遇到异常，也只能返回这一个结构化失败文档。
+`harness-kit verify`（本地/CI 均可用的确定性门禁；MR / PR 的 CI 用 `ci`，它在同一 base 上把 run-checks 和 verify 一起跑）= 所有 `invariants` 的 `enforcement`/`check` + `contracts` 的 `check`/`snapshot` + "生成物无漂移" + 显式 authority 的 context freshness + 声明的 CI 配置（`validation.ci_configs` 每个文件都存在，且至少一个仍有 `harness-kit … ci` 调用，这是文本匹配，允许 workflow 把调用委托给一个也声明了的脚本）。任一 blocking 项失败即 fail；复核过期（`content-changed` / `sources-changed`）只提示，不计失败（见 §6）。`--json` 必须只向 stdout 输出一个 `ai-harness/verify-report/v1` 文档，包含 `ok/failures/manifestErrors/context/hooks/gaps/messages`，末尾带统一的 `result` 字段（§7.1）；即使 matcher、contract baseline 或 hook 配置遇到异常，也只能返回这一个结构化失败文档。
 
 > **`verify` 不执行任何 `capabilities`**。`capabilities.verify` 只是给人 / agent 看的"如何验证本仓"指针；若真去执行会与自身无限递归。声明为 `mutating` / `background` 的 capability 一律进 GAPS（诚实标注"未在门禁里跑"），不实跑。所以放心声明 `setup: rush install`、`build: go build` 等——`verify` 不会在无网 / 无依赖环境里去跑它们。
 
@@ -244,9 +244,28 @@ GAPS 不计入失败，但会打印数量（`verify: OK (N gap(s))`）。配套*
 
 - **结构地图（暂缓 / 可选）**：核心"该看哪、别假设什么"已由 `modules`（模块卡，§9）+ `routing`（§8）用**高信噪比精选**覆盖。全量代码 dump（repomix `--compress`）不是必做项——它面向"喂给无文件访问的外部 LLM"，与 IDE agent 场景 + 渐进式披露原则不对口，且腐烂最快。真需要时**按需生成、不入库**（放 .gitignore），不当 CI/hook 固定产物。见 DESIGN 决策日志（2026-07-03）。
 - **路径不设命名白名单**：`root: agents` 从 `.agents/` 解析；`root: repo` 从仓库根解析。`docs/`、`knowledge/`、`context/` 只是可能的项目命名，不是 Harness 规则；任意现有相对路径都可登记且保持原位。
-- **新鲜度由 Agent 复核推进，不由 sync 偷偷推进**：`record-context-review --path <knowledge.path> --reason <分析依据>` 或 `--module <name>` 同时保存 context 内容 hash、绑定源 hash、理由、可选 session。`--path` 也接受同一文件的仓库相对写法（`.agents/<knowledge.path>`、`./`、末尾斜杠、target 内的绝对路径）；`--path` / `--module` 可重复，一次复核记录多项，全部解析成功才写入，失败时列出可复核的条目。新鲜度按字节判断：绑定源只改一行注释也要复核，因为注释同样可能改变文档描述的含义；控制成本的办法是只绑定文档真正描述的源文件，而不是放宽判断。verify / deliver 失败时，`nextActions` 给出 required 的 `record-context-review` 命令，列出全部待复核项。之后文档或源任一变化即 stale。hash 证明“复核后没变”，不证明语义正确；命令必须在 Agent 已读代码/测试/本地配置并作出判断之后执行。
-- **authority 是语义方向**：`derived` 要求文档跟代码事实同步；`policy` 要求实现遵守文档；`review` 要求双向核对。三种显式 authority 在首次 record 前都 blocking。未声明 authority 的 v0.2 legacy baseline 只保留 advisory 兼容路径，完成一次显式 review 后同样变成 durable blocking evidence。
-- **review 绑定完整语义输入**：删掉或替换 `binds`、修改 `authority`、知识内容变化、绑定源变化或绑定源缺失，都会让旧 review blocking stale；缺失源不能创建新的 review。这样不能靠缩小绑定范围或沿用旧 hash 把未知状态伪装成 current。
+- **新鲜度由 Agent 复核推进，不由 sync 偷偷推进**：`record-context-review --path <knowledge.path> --reason <分析依据>` 或 `--module <name>` 同时保存 context 内容 hash、绑定源 hash、理由、可选 session。`--path` 也接受同一文件的仓库相对写法（`.agents/<knowledge.path>`、`./`、末尾斜杠、target 内的绝对路径）；`--path` / `--module` 可重复，一次复核记录多项，全部解析成功才写入，失败时列出可复核的条目。新鲜度按字节判断：绑定源只改一行注释，复核也会过期，因为注释同样可能改变文档描述的含义；控制提示数量的办法是只绑定文档真正描述的源文件。复核之后文档或源任一变化即 stale。hash 证明“复核后没变”，不证明语义正确；命令必须在 Agent 已读代码/测试/本地配置并作出判断之后执行。
+- **authority 是语义方向**：`derived` 要求文档跟代码事实同步；`policy` 要求实现遵守文档；`review` 要求双向核对。三种显式 authority 在首次 record 前都 blocking。未声明 authority 的 v0.2 legacy baseline 只保留 advisory 兼容路径；完成一次显式 review 后，之后的变化按下一条的规则报告为复核过期。
+- **review 绑定完整语义输入**：删掉或替换 `binds`、修改 `authority`、知识内容变化、绑定源变化或绑定源缺失，都会让旧 review 不再是 current；缺失源不能创建新的 review。这样不能靠缩小绑定范围或沿用旧 hash 把未知状态伪装成 current。
+- **复核过期只提示，其余仍然拦**。按问题的 `code`：
+
+  | `code` | 含义 | `severity` | verify / deliver / ci |
+  | --- | --- | --- | --- |
+  | `content-changed` | 知识文档还在，内容在复核后变了；或模块卡的内容变了 | `advisory` | 只提示，不影响结论 |
+  | `sources-changed` | 绑定的源文件（或 `binds` / `entry` 的列表）在复核后变了 | `advisory` | 只提示，不影响结论 |
+  | `review-missing` | 声明了 `authority` 但从没记录过复核 | `blocking` | 失败 |
+  | `source-missing` | 绑定的源文件不存在 | `blocking` | 失败 |
+  | `target-missing` | 已有复核，但被复核的知识文档（文件或目录）不存在了 | `blocking` | 失败 |
+  | `authority-changed` | 复核之后 `authority` 改了 | `blocking` | 失败 |
+  | `orphan-review` | 已复核的 knowledge 还在 manifest 里，但不再声明 `binds` / `authority` | `blocking` | 失败 |
+  | `legacy-baseline-changed` / `retired-review` | v0.2 旧基线变化；manifest 已不再声明的 context 留下的记录 | `advisory` | 只提示 |
+
+  复核状态文件读不出来仍然是错误。
+
+  `target-missing` 和 `content-changed` 的分界是文档还在不在：文档还在、内容变了（哪怕清空了）是复核过期，只提示；文档不存在了不是过期，是复核的对象没了，仍然拦。这种情况下不能再记录复核（`record-context-review` 会报 `context target missing`），所以下一步动作是 required 的 `restore-context-targets`：恢复文档，或者从 manifest 的 `knowledge` 里去掉这条登记再 `sync`。“不存在”和 `record-context-review` 拒绝记录时用的是同一个判定：登记的路径不存在、读不出来，或者既不是文件也不是目录；登记的是目录时，目录里一个文件或链接都没有（只剩空的子目录也算）同样是不存在。Git 不保存空目录，新检出（CI）里这样的目录本来就不在，本地按同一个结论判，免得本地放行、CI 才拦。目录里还有别的文件，只是和复核时不同，是内容变化。只对知识文档有这一类；模块卡的内容就是 manifest 里那条 `modules` 声明，不是文件：入口文件没了是 `source-missing`，声明删掉是 `retired-review`。任务基点上就已经删掉的按继承处理，不拦当前任务；归属只看文档路径有没有被本任务动过（文档在不在和绑定源的内容无关，所以任务改了它 `binds` 的源文件不会把以前的删除算到自己头上），声明或复核记录被本任务改过的仍算本任务的。0.10.0 把这种情况报成 `content-changed`（当时也拦）；0.11.0 起报成 `target-missing`，`code` 的这个变化是有意的。
+
+  “只提示”的含义：`verify` 打一行 WARN，写明 `advisory: the recorded review is out of date; this does not change the result`，并给出清除它的命令；退出码、`deliver` 的 `accepted` 和戳、`ci` 的 `passed` 都不受影响。`--json` 里这些问题照旧列在 `context`（`ci` 在 `verify.context`，`deliver` 在 `staleContext`），`code` 不变，`severity` 为 `advisory`；`ci` 另在 `warnings` 里列出。`nextActions` 里对应的动作还是 `record-context-reviews`，`priority` 从 `required` 变成 `recommended`，命令不变；`record-context-review` 之后提示消失。没有“恢复成拦截”的开关。
+  - 为什么：复核过期是门禁自己的记账落后，不是改动有问题。实际使用里 `deliver` 的 needs-work 约一半是复核过期，其中多数只有这一个原因；测试、类型这类真问题只占一成左右。仍然拦的几类是另一回事：没有复核过的 authority、指向不存在文件的绑定、改了方向的 authority，说的不是记录“落后”，而是复核“不成立”。
 - **两档 guardian**：
   - 便宜档（`doctor`，可每日/每次会话跑，确定性）：drift、过期候选、`manual` 技术债。
   - LLM 档（可选、偶发、须先确认花费）：找缺失的知识/ADR、语义审计。
@@ -264,7 +283,7 @@ GAPS 不计入失败，但会打印数量（`verify: OK (N gap(s))`）。配套*
 | `harness doctor` | 开发期体检：完整性 + 漂移 + 新鲜度 + 技术债 + 影响面 owns 空匹配 / playbook 存在性 |
 | `harness verify [--json]` | 本地/CI 门禁：跑全部可执行 checks，任一失败即 fail；JSON 为单文档稳定协议 |
 | `harness accept-contract [--id]` | 把当前契约指纹记为已接受基线（有意变更后显式跑，与 sync 分开） |
-| `harness install-hooks [--git] [--stop] [--agents ...] [--allow-shared-git-hooks] [--allow-user-dispatcher]` | 装 Agent hooks；Codex linked-worktree 的用户分发器必须显式允许，原生 Git hooks 默认只在单 worktree/default path/无第三方冲突时写入 |
+| `harness install-hooks [--git] [--stop] [--agents ...] [--remove] [--allow-shared-git-hooks] [--allow-user-dispatcher]` | 装 Agent hooks；Codex linked-worktree 的用户分发器必须显式允许，原生 Git hooks 默认只在单 worktree/default path/无第三方冲突时写入；不带 `--git` / `--stop` 时装的是原生 Git hooks，不是会话门禁；`--remove` 卸载 harness-kit 自己装的 hook（见 §10） |
 | `harness plan-checks [--base] [--profile]` | 算影响面：把 diff 映射到模块、选出该跑的 checks、列出 gap；只算不跑（见 §10） |
 | `harness run-checks [--base] [--profile] [--waive <kind> --where <scope> --reason ...]` | 跑选中的 checks，持久化证据；失败或未解决的 blocking gap → 非零退出 |
 | `harness evidence [--session] [--json]` | 查看当前 worktree 最近一次（或指定 session）的验收证据 |
@@ -273,6 +292,67 @@ GAPS 不计入失败，但会打印数量（`verify: OK (N gap(s))`）。配套*
 | `harness onboard` | 打印 erzhe-harness-init skill：引导 agent 给仓库接入 harness-kit |
 
 （未来：`harness map` 生成代码地图、`harness new-adr` 起草决策记录。）
+
+### 7.1 `--json`：单文档协议与统一的 `result` 字段
+
+带 `--json` 的命令有 12 个：`upgrade`、`prepare-adoption`、`record-adoption-audit`、`verify`、`plan-checks`、`task`、`task-start`、`deliver`、`ci`、`run-checks`、`evidence`、`record-context-review`。对它们：
+
+- **stdout 是且只是一个 JSON 文档**，成功、失败、提前返回、命令内部抛错都一样。命令给人看的文本一律走 stderr。
+- **每个文档顶层都有 `result`**。各报告自己的 schema 名、已有字段、字段含义都不变，`result` 是加在后面的字段。
+- **退出码不变**：`result.exitCode` 就是进程退出码，各命令沿用自己原来的取值（见下表）。要跨命令判断结果，看 `result.outcome`，不要比较退出码。
+- 原来失败时不输出 JSON 的路径（命令抛错、只打印一行 `ERR` 就返回），现在输出一个错误文档：`{ "schema": "ai-harness/error-report/v1", "errors": [string], "result": {...} }`。
+
+`result`（schema `ai-harness/result/v1`）的字段：
+
+| 字段 | 含义 |
+| --- | --- |
+| `schema` | 固定为 `ai-harness/result/v1` |
+| `command` | 命令名，例如 `verify`；没有识别出命令时是程序名 `harness-kit` |
+| `version` | 输出这个文档的 CLI 版本 |
+| `ok` | 布尔，等价于 `exitCode == 0` |
+| `outcome` | 全局统一的结论，取值见下表 |
+| `exitCode` | 进程的退出码 |
+| `summary` | 给人看的一行摘要，不保证格式，不要解析 |
+
+`outcome` 的取值，同一种情况在所有命令里是同一个值：
+
+| `outcome` | 含义 | 例子 |
+| --- | --- | --- |
+| `passed` | 命令完成了它该做的事；有判定的命令判定通过 | 退出码 0 |
+| `failed` | 判定了改动或仓库状态，没有通过 | 检查失败、blocking gap、verify 有问题、manifest 无效、`upgrade` 被阻塞或有可用升级、没有任务记录、没有有效证据 |
+| `not-adopted` | 没有任何 Harness target 覆盖这个目录：它和同一 worktree 的上级目录都没有 `.agents/manifest.yaml` | 在没接入的仓库里运行 |
+| `usage-error` | 命令行有误，什么都没有判定 | 未知参数、缺参数值、缺必填参数、未知命令；取值不被接受（`--verdict`、选不到可复核项的 `--path` / `--module`、空的 `--reason` / `--out`）；对着 target 的子目录而不是根目录运行 |
+| `error` | 没能判定或没能完成 | git 不可用、太旧或执行失败；base 解析不了；浅历史补不齐；状态文件读不出来；命令抛出的其他错误；内部异常 |
+
+判定顺序：退出码 0 就是 `passed`；否则先看是不是命令行有误，再看目录是否被 target 覆盖（不覆盖是 `not-adopted`，在某个 target 内部是 `usage-error`），最后才是各命令自己的 `failed` / `error`。
+
+manifest 无效在每个命令里都是 `failed`，包括命令还没走到校验就被它绊倒的情况（命令抛错、而 manifest 加载或校验不过时，不再分辨这次抛错是不是它引起的，一律按 manifest 无效算）；只有同时还有判断不了的情况（算不出 diff、`--session` 不可用、验收状态读写不了）时，`plan-checks` / `run-checks` / `deliver` 仍是 `error`：例如 `contracts: 5` 会让 `verify` 在校验之前抛错（报告第一条消息以 `unexpected verification failure` 开头，退出码 1，这些都没有变），它的 `outcome` 和 `plan-checks`、`run-checks` 对同一个仓库的结论一样是 `failed`。manifest 有效时的 `unexpected verification failure` 才是 `error`。区分 `failed` / `error` 用到的几段文字（`unexpected verification failure`、`evidence state unavailable`、`validation session invalid`、`validation session not found`、`manifest-invalid`）在 `src/report-text.ts` 里定义，产生它们的命令和判定 `outcome` 的代码共用。
+
+各命令**现有**的退出码（这一节只记录，不改变它们）。列是 `outcome`，格子里是该命令在这种情况下的退出码：
+
+| 命令 | `passed` | `failed` | `not-adopted` | `usage-error` | `error` |
+| --- | --- | --- | --- | --- | --- |
+| `upgrade` | 0 | 1（阻塞；已升级但升级后的 doctor / verify 没通过）；2（`--check` 发现有可用升级） | 1 | 1 | 1 |
+| `prepare-adoption` | 0 | 1 | 1 | 1 | 1 |
+| `record-adoption-audit` | 0 | 1 | 1 | 1 | 1 |
+| `verify` | 0 | 1 | 1 | 1 | 1 |
+| `plan-checks` | 0（算出了计划，有 gap 也是 0） | 1 | 1 | 1 | 1 |
+| `task` | 0 | 1（没有任务记录） | 1 | 1 | 1 |
+| `task-start` | 0（只需要 git，没接入的仓库里也是 0） | 不出现 | 1（目录也不是 git 仓库） | 1 | 1 |
+| `deliver` | 0（`accepted` / `no-change`） | 1（`needs-work`） | 3 | 1 | 1 |
+| `ci` | 0 | 1 | 2 | 2 | 2 |
+| `run-checks` | 0 | 1 | 1 | 1 | 1 |
+| `evidence` | 0（有证据且仍有效） | 1（没有证据，或已过期 / 无效） | 1 | 1 | 1 |
+| `record-context-review` | 0 | 1 | 1 | 1 | 1 |
+
+也就是说，退出码不为 0 时，只有三处不是 1：`deliver` 的未接入是 3；`ci` 的没能判定（包括未接入和用法错误）是 2；`upgrade --check` 的“有可用升级”是 2。
+
+边界：
+
+- **commander 自己报的用法错误**（未知参数、缺参数值、缺必填参数、多余参数、未知命令）：命令行里在 `--` 之前出现 `--json` 时，stdout 输出上面的错误文档，`outcome` 为 `usage-error`；stderr 仍是 commander 原来那一行，退出码不变。这条规则只看命令行里有没有 `--json`，所以对不支持 `--json` 的命令（例如 `init --json`）也输出错误文档，内容是“未知参数 `--json`”。
+- **`--help` / `--version`** 即使同时带 `--json` 也只打印文本，退出码 0。
+- **嵌在别的报告里的报告**（`ci` 的 `verify` / `runChecks`，`deliver` 的 `runChecks`）没有 `result`；`result` 只属于命令自己输出的那个文档。
+- `failed` 与 `error` 的分界对“做事”的命令（`prepare-adoption`、`record-adoption-audit`、`record-context-review`、`task-start`）比较粗：它们抛出的错误，除了上表列出的用法错误和 manifest 无效，一律是 `error`，具体原因在 `errors` 里。
 
 ## 10. 实现 -> 验证闭环（v0.2）
 
@@ -326,7 +406,7 @@ Harness 自己生成、安装或保存的路径（`.agents/**`，包括 check �
   - 仍没有 merge-base 时：浅克隆报 `shallow-history`，完整历史报 `no-merge-base`，都是 exit 2。
   - `--no-fetch` 只用本地历史，不 fetch 也不加深。fetch 设 `GIT_TERMINAL_PROMPT=0`，失败就失败，不等密码。
   - `rev-parse --verify --quiet` 和 `merge-base` 只有“exit 1 且 stderr 为空”才算“没有这个 commit / 没有共同祖先”。其他失败（参数被拒、仓库损坏、对象缺失）报 `git-failed`（exit 2），错误里带上执行的 git 命令、退出码和 git 的 `error:` / `fatal:` 行；fetch 失败的原因同样带 git 的这些行。
-- **判定**：run-checks 与 verify 都以算出的 merge-base 为 exact base；check 进程的 `HARNESS_KIT_BASE` 就是这个 merge-base。merge-base 上已存在的 context 过期按 `deliver` 的规则记为目标分支的维护项，不算这次改动的失败（独立 `verify` 仍严格）。检查总预算不设上限，由 CI job 的超时控制。
+- **判定**：run-checks 与 verify 都以算出的 merge-base 为 exact base；check 进程的 `HARNESS_KIT_BASE` 就是这个 merge-base。merge-base 上已存在的 context 问题按 `deliver` 的规则记为目标分支的维护项，不算这次改动的失败（独立 `verify` 不做这种归属，拦截类问题在那里一律失败）。这次改动造成的复核过期只进 `warnings`，不改变结论（§6）。检查总预算不设上限，由 CI job 的超时控制。
 - **检查进程的 git 配置**：默认情况下，ci 启动的检查继承宿主的 git 配置。`--isolate-check-git-config` 只作用于 ci 为仓库启动的命令：run-checks 的检查、verify 的 `check` 和 `snapshot` 命令，以及它们再启动的进程。这些进程的环境设 `GIT_CONFIG_NOSYSTEM=1`、`GIT_CONFIG_GLOBAL=/dev/null`，并去掉 `GIT_CONFIG_SYSTEM`，于是不读系统级、`~/.gitconfig` 和 `$XDG_CONFIG_HOME/git/config`。仓库自己的配置和环境变量传入的配置（`GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>`、`GIT_CONFIG_PARAMETERS`）照常生效，其他工具的配置不受影响。ci 自己的 fetch、加深、merge-base，以及 Harness 收集 diff 的 git 调用不受影响，仍用宿主配置（例如构建机靠 `url.<base>.insteadOf` 才能连上远端）。需要 git 2.32（`GIT_CONFIG_GLOBAL`）；更旧时报 `git-unsupported`（exit 2），不会只隔离一部分。
 - **不碰本地状态**：不读也不写 deliver 戳、task 记录、waiver 和证据，结果只体现在 job 的退出码和输出里。本地 `run-checks --waive` 记下的豁免在 CI 里不生效：要么补测试，要么在 manifest 里调整模块的 test-touch 策略。
 - **退出码**：`0` 通过（选中的检查和 verify 都通过，或相对 merge-base 没有改动）；`1` 改动没通过（检查失败、blocking gap、verify 失败）；`2` 配置 / 环境错误，改动没被判定（没有或非法的 base、base 解析不到、浅克隆加深失败、没有共同历史、git 太旧 / 跑不起来 / 命令出错、目录没有 manifest、命令行用法错误、意外异常）。
@@ -357,6 +437,34 @@ Harness 自己生成、安装或保存的路径（`.agents/**`，包括 check �
   故障期间 runner 看不到已提交但未交付的改动，它们由 CLI 恢复后的下一次 Stop 和 deliver 判定。
 - 客户端配置里的外层 Stop 命令（`INPUT="$(cat)"; printf '%s' "$INPUT" | runner || { printf '%s' "$INPUT" | grep -Eq '"stop_hook_active"…true' && <放行提示>; } || printf <block>`）先把 hook 输入读进变量，再把副本交给 runner。runner 文件缺失、`git rev-parse` 失败，或 runner 读完输入后异常退出（被信号杀掉、被手改）时，兜底读的仍是同一份输入，所以每轮最多拦一次。拦截文案要求手动跑 AGENTS.md 里钉版本的 deliver，跑不了就照实说未验证再停一次；客户端重跑时放行，并像 runner 自己的放行一样提示“未验证”：Claude Code 收到 `systemMessage`，Codex 在 stderr 看到提示。Cursor 由 `loop_limit` 限制循环，外层不加这层判断。0.8.1 的 `runner || grep … || printf` 和 0.8.0 及以前的无条件兜底仍识别为受管，重装或 upgrade 时原位替换。本地 `HARNESS_KIT_CMD=…` override 写在 runner 调用（`bash …`）之前；写在整条命令最前面时到不了 runner，不算已安装的 Harness 命令。runner 在终端里手动运行时（stdin 是 TTY）把输入当成 `{}`，不会卡在 `cat` 上。
 - CLI 能跑时，同一份改动在一个会话里只拦一次：拦截后的 Stop 若改动指纹与上次拦截完全相同（Agent 在这个会话里没法 deliver，也没再改文件），放行并记为 lifecycle `reason: loop-exit`，不要求客户端带重跑标记。第一次这样放行时提示“未验证”：Claude Code 收到 `systemMessage`、Cursor 收到 `{}`、Codex 在 stderr 看到提示；之后同一指纹的 Stop 静默放行，不再提示。`loop-exit` 永远不算门禁证据，Hook 状态显示 DEGRADED，直到下一次真实交付。只要文件有任何变化，就照常再拦。上次拦截的指纹和是否已提示按客户端会话记在 Git admin dir（`stop-guard-<token>.json`，24 小时过期，过期后同一份改动会再拦一次），不依赖 SessionStart；Stop 因干净工作区或戳放行时清掉。改动范围算不出来时（例如任务 base 的提交已被 amend 并清理），记的是「`(scope-error)` 加工作区相对 HEAD 的指纹」，所以之后每一次新的改动仍然各拦一次；只有连 HEAD 都读不出时才退回固定记号。
+
+**客户端支持状态**（0.11.0 起）。事实来源是 `src/agent-support.ts`；`install-hooks --help`、README 和这里的表都从它来，`test/agent-support.test.ts` 核对三处一致：
+
+| 客户端 | 状态 | 含义 |
+| --- | --- | --- |
+| Claude Code | 完整支持 | 会话门禁按它开发和维护 |
+| Cursor | 冻结 | 代码保留、行为不变；只修会坏的和安全相关的问题，不加新功能 |
+| Codex | 冻结 | 代码保留、行为不变；只修会坏的和安全相关的问题，不加新功能 |
+
+- 冻结的含义：不删任何代码路径，不改现有行为，`--agents` 的默认值仍是全部三个客户端。给 Cursor 或 Codex 安装会话 hook 时，输出里加一行冻结提示，不影响退出码。
+- `install-hooks --remove` 对三个客户端都可用。
+- **Cursor 的一个已知缺口，没有修**：Cursor 的开会话 hook（`sessionStart`）是异步触发的，Agent 可以抢在 hook 记下初始状态之前改文件。这些文件会被当成接手时就有的改动，之后的 Stop 不拦。这一条只从 Cursor 的文档和本仓的代码推出，没有实测。
+
+**卸载（`install-hooks --remove`，0.11.0 起）**：把 harness-kit 自己装的东西拿掉，别人的东西一个字节不动。只输出给人看的文本，没有 `--json`。
+
+- **范围**：`--remove --stop` 只卸会话 hook（可用 `--agents` 限定客户端）；`--remove --git` 只卸原生 Git hook；只写 `--remove` 两类都卸。和 `--force` 同时给出是错误。`--agents` 是给 `--stop` 用的：`--remove` 带 `--agents` 却没有 `--stop` 时什么都不删，报用法错误并退出 1（否则会按“两类都卸”把原生 Git hook 也卸掉）。安装模式下 `--agents` 的行为没有变。
+- **认“自己的”**：会话 hook 用安装和 `verify` 的同一套识别（`isInstalledAgentHookCommand`，含旧写法和 `HARNESS_KIT_CMD` 前缀）；原生 Git hook 和 runner 看 harness-kit 的标记。
+- **客户端配置**（`.claude/settings.json`、`.cursor/hooks.json`、`.codex/hooks.json`）：只删自己的条目。删除按 JSON 文本剪除，不重新序列化，所以别人的条目、其他键和它们的缩进逐字节保留。只装过 harness-kit 条目的 hook 数组、`hooks` 对象随条目一起删；文件里没有别的内容了（Cursor 的 `"version": 1` 不算内容）就删掉文件，目录空了也一起删。读不成 JSON 对象的文件、软链接、任何位置有重名键的文件都不编辑：里面提到 runner 时报错退出 1，否则原样留下。重名键在决定删什么之前、对整份文件检查：`JSON.parse` 只留同名成员里的最后一个，照它判断“没有别的内容了”会把另一个成员里别人的 hook 一起删掉；重名键即使在和 hook 无关的位置（例如 `permissions` 里），这份文件对不同的读取方也是不同的内容，同样不编辑。用户级 `hooks.json` 按同一条规则处理。
+- **`.codex/config.toml`**：只删 `[features]` 下带 harness-kit 标记注释的 `hooks = true`。`.codex/hooks.json` 里还有别人的 hook 时保留并说明；没有标记的设置不动。`[features]` 表头保留，即使表里已经空了：分不清它是安装时追加的还是原来就有的，空表不设置任何东西。只有文件里除了这三行什么都没有时才删文件。
+- **runner**：带 harness-kit 标记，且 `.claude/settings.json`、`.claude/settings.local.json`、`.cursor/hooks.json`、`.codex/hooks.json` 都不再提到它、当前 worktree 也没有 Codex 登记时才删。
+- **原生 Git hook**：只在仓库自己的 hooks 目录里删带标记的 `pre-commit` / `pre-push`。目录被多个 worktree 共用时必须带 `--allow-shared-git-hooks`，否则拒绝并退出 1。hooks 目录是软链接、解析后的真实路径不在本仓库的 Git 公共目录之内时，也按共用处理（别的仓库可能链到同一个目录，`git worktree list` 看不出来）。这条只约束卸载，安装的行为没有变。
+- **Codex 用户级分发器**：
+  - 默认只删当前 worktree 在其 Git 管理目录里的登记，不写 `CODEX_HOME`；没有登记时分发器对这个 worktree 是空操作。输出里说明用户目录留下了什么，并给出一并删除的命令。
+  - 带 `--allow-user-dispatcher`（和安装用同一个确认参数）才删 `CODEX_HOME` 里的分发器程序和用户级 `hooks.json` 中完全匹配的两组条目，其余条目逐字节保留。`hooks.json` 里还留着一组提到分发器但不完全匹配的条目（被人改过）时，分发器程序保留并说明，免得 Codex 去调用一个已经删掉的文件。
+  - 登记存在各 worktree 自己的 Git 管理目录里，`CODEX_HOME` 里没有清单。同一仓库的其他 worktree 还有登记文件时保留分发器并列出它们，登记文件读不出来也算；其他仓库的登记看不到，输出里明说。
+  - `CODEX_HOME` 不存在时不创建。里面的文件是软链接这类安装器不会写的形态时不检查也不改：默认只报告保留，带 `--allow-user-dispatcher` 时算没卸成，退出 1。
+- **幂等**：没有要卸的时逐项报告“本来就没有”，退出 0。
+- **卸完之后**：会话 hook 本来就是可选的，`verify` / `deliver` / `ci` 照常；`upgrade` 只刷新仍然装着的客户端，不会把卸掉的装回来。
 
 **会话中途刷新 Hook**：SessionStart 把会话绑定到当时的配置指纹，以后配置变了旧证据就不再背书。upgrade 或 install-hooks 在会话中途换了 runner（以及 Harness 自己的配置条目）时，Stop 在以下条件都满足时把会话重新绑定到当前配置（lifecycle `stop.rebound: true`），同一会话照样能证明 `hookActive`：当前配置指纹存在（runner 正是运行中的这个版本的受管脚本，所以这次 Stop 确实经过新 runner）；客户端项目配置去掉 Harness 自己的 hook 条目后，与 SessionStart 时一致（0.8.1 起 SessionStart 记录 `hookForeignFingerprint`；更早的会话用会话 base 提交里的配置比对）。有第三方 hook 改动、配置读不出来，或者是 linked worktree 的 Codex，都不重新绑定，仍要在新会话里证明。
 

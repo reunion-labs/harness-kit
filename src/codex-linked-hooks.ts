@@ -1,11 +1,13 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import pkg from "../package.json";
 import { gitAdminDir, gitRoot } from "./git";
+import { isRefusal, planGroupStyleRemoval } from "./hook-removal";
 import {
   inspectManagedFiles,
+  removeManagedFile,
   writeManagedFiles,
   type ManagedFileInspection,
   type ManagedFileTarget,
@@ -533,4 +535,199 @@ export function inspectCodexLinkedHooks(repoInput: string): CodexLinkedInspectio
   }
 
   return { linked: true, configured: issues.length === 0, issues, artifacts };
+}
+
+/** One thing `install-hooks --remove` looked at, for its report. */
+export interface CodexRemovalItem {
+  state: "removed" | "kept" | "absent" | "failed";
+  what: string;
+  note: string;
+}
+
+/**
+ * The CODEX_HOME install-hooks would write its user dispatcher to, resolved
+ * the same way but without creating anything; null when it does not exist.
+ */
+export function existingCodexHookSourceHome(options: CodexLinkedPrepareOptions = {}): string | null {
+  const env = options.env ?? process.env;
+  const userHome = options.homeDir ?? homedir();
+  const runtime = resolve(env.CODEX_HOME ?? join(userHome, ".codex"));
+  const orca = env.ORCA_CODEX_HOME?.trim();
+  const source = env.ORCA_WORKTREE_ID?.trim() && orca && canonical(resolve(orca)) === canonical(runtime) ? join(userHome, ".codex") : runtime;
+  try {
+    return statSync(source).isDirectory() ? realpathSync(source) : null;
+  } catch {
+    return null;
+  }
+}
+
+function removeEmptyDirectory(path: string): void {
+  try {
+    rmdirSync(path);
+  } catch {
+    // Not empty, or already gone: either way it stays as it is.
+  }
+}
+
+/**
+ * Take this worktree's registration out of its Git admin directory. Without a
+ * registration the user dispatcher does nothing for this worktree, whatever
+ * stays in CODEX_HOME. Returns the CODEX_HOME the registration named.
+ */
+export function removeCodexLinkedRegistration(repoInput: string): { item: CodexRemovalItem; codexHome: string | null } {
+  const what = `$GIT_DIR/${REGISTRATION_REL}`;
+  let gitDir: string;
+  try {
+    gitDir = canonical(gitAdminDir(canonical(gitRoot(repoInput))));
+  } catch {
+    return { item: { state: "absent", what, note: "not a Git worktree" }, codexHome: null };
+  }
+  const inspected = inspectManagedFiles(gitDir, [[REGISTRATION_REL, ""]])[0]!;
+  if (inspected.currentContent === null) return { item: { state: "absent", what, note: "this worktree is not registered with a Codex user dispatcher" }, codexHome: null };
+  let schema: unknown;
+  let codexHome: string | null = null;
+  try {
+    const value = JSON.parse(inspected.currentContent) as { schema?: unknown; codexHome?: unknown };
+    schema = value?.schema;
+    if (typeof value?.codexHome === "string") codexHome = canonical(value.codexHome);
+  } catch {
+    schema = undefined;
+  }
+  if (schema !== CODEX_LINKED_PROTOCOL)
+    return { item: { state: "kept", what, note: `${inspected.absolutePath} is not a ${CODEX_LINKED_PROTOCOL} registration` }, codexHome: null };
+  removeManagedFile(gitDir, REGISTRATION_REL, inspected.currentContent);
+  removeEmptyDirectory(join(gitDir, "harness-kit"));
+  return { item: { state: "removed", what, note: `${inspected.absolutePath}: this worktree is no longer registered` }, codexHome };
+}
+
+/** Whether this worktree is registered with a Codex user dispatcher (the registration names the project runner by hash). */
+export function hasCodexLinkedRegistration(repoInput: string): boolean {
+  try {
+    return existsSync(join(canonical(gitAdminDir(canonical(gitRoot(repoInput)))), REGISTRATION_REL));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Other worktrees of this repository that still hold a registration with the
+ * dispatcher in `codexHome`. Registrations live in each worktree's own Git
+ * admin directory; there is no list of them in CODEX_HOME, so worktrees of
+ * other repositories cannot be seen from here. A registration counts while
+ * its file exists, whether or not its worktree directory is still there or
+ * the file can be read: `git worktree prune` is what says a worktree is gone.
+ */
+export function otherCodexRegistrations(repoInput: string, codexHome: string): string[] {
+  let own: string;
+  let common: string;
+  try {
+    const root = canonical(gitRoot(repoInput));
+    own = canonical(gitAdminDir(root));
+    common = canonical(
+      resolve(root, execFileSync("git", ["rev-parse", "--git-common-dir"], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim()),
+    );
+  } catch {
+    return [];
+  }
+  const adminDirs = [common];
+  try {
+    adminDirs.push(...readdirSync(join(common, "worktrees")).map((name) => join(common, "worktrees", name)));
+  } catch {
+    // No linked worktrees.
+  }
+  const registered: string[] = [];
+  for (const dir of adminDirs) {
+    if (canonical(dir) === own) continue;
+    const path = join(dir, REGISTRATION_REL);
+    let raw: string;
+    try {
+      raw = readFileSync(path, "utf8");
+    } catch {
+      continue;
+    }
+    try {
+      const registration = registrationFrom(raw, path);
+      if (canonical(registration.codexHome) === codexHome) registered.push(registration.repoRoot);
+    } catch {
+      // There is a registration file, but it cannot be read as one: unknown counts as still registered.
+      registered.push(`${path} (unreadable registration)`);
+    }
+  }
+  return registered.sort();
+}
+
+function namesDispatcher(content: string): boolean {
+  return content.includes(DISPATCH_ID) || content.includes(DISPATCHER_REL);
+}
+
+function planUserHooksRemoval(content: string, codexHome: string): ReturnType<typeof planGroupStyleRemoval> {
+  return planGroupStyleRemoval(content, (group, event) => (isExactManagedUserGroup(group, codexHome, event) ? "group" : null));
+}
+
+function managedUserGroupsIn(content: string, codexHome: string): number {
+  const plan = planUserHooksRemoval(content, codexHome);
+  // A file that cannot be planned but names the dispatcher still counts as holding something of ours.
+  return isRefusal(plan) ? Number(namesDispatcher(content)) : plan.managed;
+}
+
+/** What of harness-kit's is in `codexHome`, without changing anything. */
+export function inspectCodexUserDispatcher(codexHome: string): { dispatcher: "managed" | "foreign" | "absent"; hookGroups: number } {
+  const [hooks, dispatcher] = inspectManagedFiles(codexHome, [
+    [USER_HOOKS_REL, ""],
+    [DISPATCHER_REL, ""],
+  ]);
+  return {
+    dispatcher: dispatcher!.currentContent === null ? "absent" : dispatcher!.currentContent.includes(DISPATCHER_MARK) ? "managed" : "foreign",
+    hookGroups: hooks!.currentContent === null ? 0 : managedUserGroupsIn(hooks!.currentContent, codexHome),
+  };
+}
+
+/**
+ * Remove the dispatcher program and harness-kit's own two groups from the
+ * user-level hooks.json in `codexHome`; other groups and keys stay byte for
+ * byte. The caller has made sure no worktree it can see is still registered.
+ */
+export function removeCodexUserDispatcher(codexHome: string): CodexRemovalItem[] {
+  const items: CodexRemovalItem[] = [];
+  const hooksPath = join(codexHome, USER_HOOKS_REL);
+  const hooks = inspectManagedFiles(codexHome, [[USER_HOOKS_REL, ""]])[0]!;
+  const plan = hooks.currentContent === null ? null : planUserHooksRemoval(hooks.currentContent, codexHome);
+  if (hooks.currentContent !== null && plan && isRefusal(plan)) {
+    items.push(
+      namesDispatcher(hooks.currentContent)
+        ? { state: "failed", what: hooksPath, note: `${plan.refused}, yet it names the harness-kit dispatcher; the file was not changed: fix it or take the entries out by hand` }
+        : { state: "kept", what: hooksPath, note: `${plan.refused}; left untouched` },
+    );
+  } else if (hooks.currentContent === null || !plan || isRefusal(plan) || !plan.managed) {
+    items.push({ state: "absent", what: hooksPath, note: "no harness-kit dispatcher entries" });
+  } else if (plan.after === null) {
+    removeManagedFile(codexHome, USER_HOOKS_REL, hooks.currentContent);
+    items.push({ state: "removed", what: hooksPath, note: "harness-kit's SessionStart + Stop dispatcher entries; nothing else was in the file, so it is deleted" });
+  } else {
+    writeManagedFiles(codexHome, [[USER_HOOKS_REL, plan.after]], {
+      authorize: (current) => assertInspectionsUnchanged([hooks], current, "Codex user Hook source"),
+    });
+    items.push({
+      state: "removed",
+      what: hooksPath,
+      note: `harness-kit's SessionStart + Stop dispatcher entries; ${plan.otherHooks} other hook(s)${plan.otherKeys.length ? ` and the keys ${plan.otherKeys.join(", ")}` : ""} left as they were`,
+    });
+  }
+
+  const dispatcherPath = join(codexHome, DISPATCHER_REL);
+  const dispatcher = inspectManagedFiles(codexHome, [[DISPATCHER_REL, ""]])[0]!;
+  // A group that names the dispatcher but is not exactly what install-hooks writes (edited, or from
+  // another CODEX_HOME spelling) is not removed above; deleting the program under it would leave
+  // Codex calling a file that is gone, in every repository.
+  const stillCalled = namesDispatcher(inspectManagedFiles(codexHome, [[USER_HOOKS_REL, ""]])[0]!.currentContent ?? "");
+  if (dispatcher.currentContent === null) items.push({ state: "absent", what: dispatcherPath, note: "no dispatcher program" });
+  else if (!dispatcher.currentContent.includes(DISPATCHER_MARK)) items.push({ state: "kept", what: dispatcherPath, note: "not written by harness-kit" });
+  else if (stillCalled)
+    items.push({ state: "kept", what: dispatcherPath, note: `${hooksPath} still has an entry that names it but is not exactly what install-hooks writes; take that entry out by hand, then run this again` });
+  else {
+    removeManagedFile(codexHome, DISPATCHER_REL, dispatcher.currentContent);
+    removeEmptyDirectory(join(codexHome, "harness-kit"));
+    items.push({ state: "removed", what: dispatcherPath, note: "the dispatcher program" });
+  }
+  return items;
 }

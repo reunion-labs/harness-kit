@@ -1,6 +1,6 @@
 import { resolve } from "node:path";
 import { recordAdoptionAudit } from "../adoption";
-import { ok } from "../util";
+import { ok, UsageError } from "../util";
 
 export interface RecordAdoptionAuditCommandOpts {
   candidate: string;
@@ -12,8 +12,8 @@ export interface RecordAdoptionAuditCommandOpts {
 }
 
 export function recordAdoptionAuditCmd(repo: string, opts: RecordAdoptionAuditCommandOpts): number {
-  if (!opts.candidate?.trim()) throw new Error("candidate directory is required");
-  if (!opts.report?.trim()) throw new Error("audit report path is required");
+  if (!opts.candidate?.trim()) throw new UsageError("candidate directory is required");
+  if (!opts.report?.trim()) throw new UsageError("audit report path is required");
   const recorded = recordAdoptionAudit(repo, resolve(opts.candidate), {
     verdict: opts.verdict,
     reason: opts.reason,

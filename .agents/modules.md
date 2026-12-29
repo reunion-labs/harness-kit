@@ -2,14 +2,26 @@
 
 # Module map
 
-## cli — 命令入口与分发（commander）
-- Entry: `src/cli.ts`
-- Owns (prod): `src/cli.ts`, `scripts/cli-interface-snapshot.mjs`
-- Tests: `test/cli.test.ts`
+## cli — 命令定义（commander）、入口与命令面快照
+- Entry: `src/cli.ts`, `src/program.ts`
+- Owns (prod): `src/cli.ts`, `src/program.ts`, `src/cli-surface.ts`, `src/command-result.ts`, `src/report-text.ts`, `scripts/cli-interface-snapshot.mjs`
+- Tests: `test/cli.test.ts`, `test/cli-surface.test.ts`, `test/downstream-contract.test.ts`, `test/json-result.test.ts`
 - Checks: `test`, `typecheck`
 - Test touch: `required`
+- Must know: src/program.ts 的 buildProgram() 只构造 program；src/cli.ts 只解析并执行。测试和快照读定义时不会执行任何命令
+- Must know: cli-interface 快照（.agents/contracts/cli-interface.snapshot）由 src/cli-surface.ts 从定义生成：每个命令（含隐藏的 hook-event）80 列的帮助原文，加一段帮助里看不到的定义（必填、隐藏、原始默认值）
+- Must know: 带 --json 的命令用 run() 注册（不是 guard()）：src/command-result.ts 先截住命令的 stdout，再只输出一个 JSON 文档并加上统一的 result（schema ai-harness/result/v1）；命令没打印报告（抛错、只打印 ERR 就返回）时输出 ai-harness/error-report/v1
+- Must know: result.outcome 是全局表（passed / failed / not-adopted / usage-error / error），判定顺序和各命令退出码对照在 SPEC-v0.md §7.1；result.exitCode 就是进程退出码
 - Pitfall: 新命令记得用 guard() 包裹，统一错误退出码
-- Pitfall: 公开命令或 flag 改动要更新完整 help snapshot，不能只看顶层 --help
+- Pitfall: 命令面改动（命令、参数、默认值、说明、隐藏与否）要用 accept-contract --id cli-interface 更新快照；没更新时 test/cli-surface.test.ts 和 verify 都会失败
+- Pitfall: 快照不含版本号也不依赖终端宽度；不要把 pkg.version 或 process.stdout.columns 带进帮助文本
+- Pitfall: ci 的用法错误退出码是 2（exitOverride），其他命令是 commander 默认的 1；下游靠这个区分“没判定”和“改动没过”
+- Pitfall: 统一的是 result.outcome，不是退出码：各命令的退出码一个都不能为了统一去改（未接入：verify 1、ci 2、deliver 3）
+- Pitfall: 新加带 --json 的命令必须走 run()，并补进 test/json-result.test.ts 的字段清单（测试会比对命令列表）；报告只能加字段，不能删、改名、改类型
+- Pitfall: 命令行本身写错（缺选择器、取值不合法）要抛 util 的 UsageError 才会被归为 usage-error；普通 Error 一律是 error
+- Pitfall: 判定 failed / error 时读回的几段文字在 src/report-text.ts，产生它们的命令和 command-result 共用同一个常量；新加这类判断也照这样做，不要再写字面量
+- Pitfall: manifest 无效在每个命令里都是 failed，包括命令没走到校验就抛错的情况（例如 verify 遇到 contracts 写成数字 5）；抛错时不分辨是不是它引起的。只有同时算不出 diff、会话不可用或验收状态读写不了时，plan-checks / run-checks / deliver 仍是 error
+- Pitfall: commander 自己报的用法错误在命令行带 --json 时也输出错误文档（onCommanderExit）；--help / --version 即使带 --json 也只打印文本
 
 ## manifest — manifest schema + 加载 + 校验
 - Entry: `src/manifest.ts`
@@ -66,9 +78,10 @@
 ## validation-runner — plan-checks / run-checks / evidence 与持久化验收状态
 - Entry: `src/commands/run-checks.ts`
 - Owns (prod): `src/commands/plan-checks.ts`, `src/commands/run-checks.ts`, `src/commands/evidence.ts`, `src/validation-state.ts`, `src/validation-plan.ts`, `src/validation-gates.ts`
-- Tests: `test/run-checks.test.ts`, `test/validation-state.test.ts`, `test/doctor.test.ts`, `test/verify.test.ts`
+- Tests: `test/run-checks.test.ts`, `test/validation-state.test.ts`, `test/doctor.test.ts`, `test/verify.test.ts`, `test/downstream-contract.test.ts`
 - Checks: `test`, `typecheck`
 - Test touch: `required`
+- Pitfall: plan-checks 的参数、退出码（0 算出了计划，有 gap 也是 0；1 算不出可信的计划或用法错误）和 --json 字段是下游契约，改之前先看 test/downstream-contract.test.ts
 - Pitfall: run-checks 只执行可终止、无副作用的 capability；unknown/background/mutating 都必须 fail closed
 - Pitfall: waiver 只允许覆盖类 gap，且仅对同一 change fingerprint + gap kind + scope 生效，理由不能为空
 - Pitfall: evidence 读取时必须重算代码与 validation-plan fingerprint；代码、policy/planner 变化或旧证据缺少计划绑定都必须 stale + 非零退出
@@ -89,7 +102,8 @@
 - Pitfall: 改动范围：task/--base 优先，否则降级 worktree vs HEAD；禁止默认 merge-base origin/main
 - Pitfall: deliver 路径 budgetMs=0（长跑允许）；mutating/background 仍 fail closed
 - Pitfall: stamp 只写 Git admin 私有状态，读取时必须 freshness 重算
-- Pitfall: 继承的 context 过期只在本任务没碰它的输入（binds/entry、知识文档、manifest 声明、state 复核记录）时降为 maintenance；独立 verify 仍严格
+- Pitfall: 继承的 context 问题只在本任务没碰它的输入（binds/entry、知识文档、manifest 声明、state 复核记录）时降为 maintenance；独立 verify 不做归属，拦截类问题在那里一律失败
+- Pitfall: 本任务造成的复核过期不让 deliver 变 needs-work：列在 staleContext，文本里单独一段并写明不影响结论，recommended 动作放在 RECOMMENDED 段（MAINTENANCE 段只放继承项）
 - Pitfall: 目录没有 manifest 时先找祖先和嵌套 target：祖先存在就要求到 target 根重跑，否则 not-adopted（exit 3），不写任何证据
 - Pitfall: stamp 按 target 读取（inspectDeliveryStamp / coveringStampEvidence 不能用 gitRoot），否则嵌套 target 读到外层 target 的戳
 - Pitfall: task 记录会跨会话留在 Git admin dir；deliver 必须报告它的来源，并在超过 7 天或 base 不是 HEAD 祖先时警告
@@ -97,7 +111,7 @@
 ## ci-gate — CI 合码门禁：从参数 / CI 环境变量确定 base，补齐算 merge-base 所需的历史，在同一 merge-base 上跑 run-checks + verify
 - Entry: `src/commands/ci.ts`
 - Owns (prod): `src/ci.ts`, `src/commands/ci.ts`
-- Tests: `test/ci.test.ts`
+- Tests: `test/ci.test.ts`, `test/downstream-contract.test.ts`
 - Checks: `test`, `typecheck`
 - Test touch: `required`
 - Pitfall: base 优先级：--base > HARNESS_KIT_BASE > GitLab MR（DIFF_BASE_SHA；merged_result / merge_train 先用目标分支）> GITHUB_BASE_REF > push / merge queue 的推送区间；都没有就 exit 2，绝不猜 HEAD~1
@@ -105,6 +119,7 @@
 - Pitfall: 浅克隆要同时加深 base 和 HEAD 两侧：浅 HEAD 没有父提交，base 在本地也算不出 merge-base；逐步 --deepen 后再 --unshallow，仍不行报 shallow-history
 - Pitfall: ci 不读也不写本地 deliver 状态：run-checks 传 record:false，verify 传 recordManualEvidence:false；本地 waiver 在 CI 里不生效
 - Pitfall: 选中的检查在 CI 的干净检出上看不到改动（不带 base 的 git diff --check）时写进 warnings：不改结论，但要说清它没查任何东西
+- Pitfall: 这次改动造成的复核过期也只进 warnings（verify.context 里照旧列出），不改结论
 - Pitfall: 来自参数或环境变量的 base 只接受分支 / ref / commit 形状，拒绝以 - 开头、范围和 refspec；git 一律参数数组 + --end-of-options，fetch 设 GIT_TERMINAL_PROMPT=0
 - Pitfall: 单测要清掉宿主的 GITHUB_* / GITLAB_* / CI_* / HARNESS_KIT_BASE，否则在 CI 里跑测试会被宿主变量带偏
 - Pitfall: 启动时先查 git 版本（>= 2.24），太旧报 git-unsupported；rev-parse --verify --quiet / merge-base 只有 exit 1 且 stderr 为空才算“没有”，其他失败报 git-failed 并带 git 的 stderr，不能读成 no-merge-base
@@ -112,10 +127,23 @@
 
 ## agent-hooks — Claude Code / Cursor / Codex 的 SessionStart + Stop 生命周期门禁
 - Entry: `src/commands/hook-event.ts`
-- Owns (prod): `src/commands/install-hooks.ts`, `src/commands/stop-hooks.ts`, `src/commands/hook-event.ts`, `src/hook-status.ts`, `src/codex-linked-hooks.ts`, `src/cli-cache.ts`
-- Tests: `test/install-hooks.test.ts`, `test/hook-event.test.ts`, `test/codex-linked-hooks.test.ts`, `test/cli-cache.test.ts`
+- Owns (prod): `src/commands/install-hooks.ts`, `src/commands/remove-hooks.ts`, `src/commands/stop-hooks.ts`, `src/commands/hook-event.ts`, `src/hook-status.ts`, `src/hook-removal.ts`, `src/json-splice.ts`, `src/agent-support.ts`, `src/codex-linked-hooks.ts`, `src/cli-cache.ts`
+- Tests: `test/install-hooks.test.ts`, `test/remove-hooks.test.ts`, `test/json-splice.test.ts`, `test/agent-support.test.ts`, `test/hook-event.test.ts`, `test/codex-linked-hooks.test.ts`, `test/cli-cache.test.ts`
 - Checks: `test`, `typecheck`
 - Test touch: `required`
+- Must know: 客户端支持状态只写在 src/agent-support.ts：Claude Code 完整支持；Cursor、Codex 冻结（代码保留、行为不变，只修会坏的和安全相关的问题，不加新功能）。帮助文本从它生成，README 和 SPEC 的表由 test/agent-support.test.ts 比对
+- Must know: install-hooks 不带 --git / --stop 时装的是原生 Git hooks（一直如此，没有改）；install-hooks --remove 不带选择器时两类都卸
+- Must know: 卸载在 src/commands/remove-hooks.ts：只拿掉 harness-kit 自己的条目和文件，逐项报告删了什么、留了什么和原因、本来就没有什么；可重复执行，退出码 0；有自己的东西没卸掉才是 1
+- Pitfall: 冻结的客户端不加功能也不改行为：新能力只做 Claude Code；给 Cursor / Codex 的安装路径只动修复和安全问题，冻结提示不能影响退出码
+- Pitfall: 卸载认“自己的”必须和安装、verify 用同一套识别（isInstalledAgentHookCommand，含旧写法）；改识别规则时两边一起改，否则旧版本装的条目卸不掉
+- Pitfall: 客户端配置按 JSON 文本剪除（src/json-splice.ts），不要 JSON.parse 后重新序列化：别人的条目、键和缩进要逐字节保留；文件里没有别的内容才删文件
+- Pitfall: runner 最后删，且只在没有任何客户端配置（含 .claude/settings.local.json）和 Codex 登记引用它时删；.codex/config.toml 只删 [features] 下带标记注释的 hooks = true，别人的 Codex hook 还在时保留，[features] 表头不删（分不清是谁写的）
+- Pitfall: 拿不准是不是自己的就保留：读不成 JSON 的配置、软链接、重名键、被改过的用户级分发器条目、读不出来的其他 worktree 登记，都不动并说明原因；只有确认是自己的东西没卸掉才退出 1
+- Pitfall: 重名键要在决定删什么之前、对整份文件检查（findDuplicateJsonMember）：JSON.parse 只留最后一个同名成员，照解析结果判断“没有别的内容了”会把另一个成员里别人的 hook 删掉
+- Pitfall: --remove 带 --agents 而没有 --stop 是用法错误，什么都不删；hooks 目录链接到仓库 Git 目录之外时，卸载按共用处理（要 --allow-shared-git-hooks）
+- Pitfall: --remove 默认不写 CODEX_HOME，只删本 worktree 在 Git admin dir 里的登记；删用户级分发器必须带 --allow-user-dispatcher，同仓库其他 worktree 还有登记时保留。登记没有集中清单，别的仓库的登记看不到，输出里必须明说
+- Pitfall: 原生 Git hook 的卸载和安装用同一个确认：hooks 目录被多个 worktree 共用时没有 --allow-shared-git-hooks 就拒绝
+- Pitfall: 测试和手工试跑绝不碰真实的 ~/.codex、~/.claude、~/.cursor：git-sandbox 换了 HOME 并去掉宿主的 CODEX_HOME / ORCA_*，涉及用户级分发器的用例一律显式设临时 CODEX_HOME
 - Pitfall: Claude/Codex 用 stdout JSON decision=block；Cursor 用 stdout JSON followup_message
 - Pitfall: Stop 默认 thin（查 stamp），HARNESS_KIT_STOP_MODE=execute 才内嵌重跑；禁止因缺 SessionStart 要求新会话
 - Pitfall: 每次 Stop 都记 lifecycle 观察，thin 放行时绑定它接受的 deliver 戳；记录不得移动 manual latest 指针，也不得改变放行或拦截结论
@@ -151,6 +179,7 @@
 - Checks: `test`, `typecheck`
 - Test touch: `required`
 - Pitfall: 接管授权必须在同一次 preflight 上完成，不能先 inspect 再另一次 write 留 TOCTOU 缝隙
+- Pitfall: removeManagedFile 只删调用方检查过的那份字节：先把文件改名挪开，再核对 inode 和内容，不符就放回；软链接、目录、仓外路径一律拒绝
 - Pitfall: audit bundle/receipt 必须在仓外且内容寻址；apply 重新渲染核对，不能把候选当任意写入源
 - Pitfall: init 非 force 要先统一预检全部 scaffold；legacy 文件 mode 与 guidance 的原位字节/拓扑都必须进入审计绑定
 - Pitfall: guidance 普通文件必须走仓库范围的 O_NOFOLLOW + inode 绑定读取；不能 lstat 后直接按路径 read 留软链接替换窗口
@@ -181,13 +210,20 @@
 ## context-freshness — 任意 repo 文档登记、authority 语义与 Agent review evidence
 - Entry: `src/state.ts`
 - Owns (prod): `src/state.ts`, `src/commands/record-context-review.ts`
-- Tests: `test/state.test.ts`, `test/context-review.test.ts`, `test/doctor.test.ts`, `test/verify.test.ts`
+- Tests: `test/state.test.ts`, `test/context-review.test.ts`, `test/stale-review.test.ts`, `test/doctor.test.ts`, `test/verify.test.ts`
 - Checks: `test`, `typecheck`
 - Test touch: `required`
+- Must know: 复核过期（content-changed / sources-changed）只提示：severity 是 advisory，verify 打 WARN 不计失败，deliver / ci 的结论不变，NEXT ACTIONS 还是 record-context-reviews，只是 priority 变成 recommended
+- Must know: 仍然拦的是复核不成立的几类：review-missing、source-missing、target-missing、authority-changed、orphan-review；复核状态读不出来仍是错误
+- Must know: target-missing：已有复核、但被复核的知识文档不存在了（contentHash 为 (missing)）。它不是过期复核，不进 isStaleReview；下一步是恢复文档或去掉登记（restore-context-targets），不能让人去记录复核。继承判定只看文档路径有没有被本任务动过，不看 binds 的源文件
+- Pitfall: 不要让复核过期重新计入 verify 的 failures，也没有“恢复成拦截”的开关；要改这条先看 journal 2026-12-29 的决定
+- Pitfall: 给某个 code 降级之前先列出它覆盖的每一种状态：content-changed 曾经把“文档被删”也算进去，降成提示后门禁全部放行，后来才拆出 target-missing
+- Pitfall: 过期提示必须看得见：文本里带 STALE_REVIEW_NOTE 和清除它的命令，--json 的 context 里照旧列出（code 不变）
 - Pitfall: root=repo 表示 path 从仓库根解析，不代表固定目录名，也不搬运业务文档
 - Pitfall: authority=derived/policy/review 都要求显式 Agent 复核；hash 只能证明之后没变，不能证明分析质量
 - Pitfall: 删除 binds、切换 authority 或绑定源缺失都必须让旧 review 失效，不能靠旧 hash 继续显示 current
 - Pitfall: inheritedContextKeys 拿不准就保持 task-scoped：base 没有 manifest、读 base 失败、声明或复核记录有任何差异都不算继承
+- Pitfall: 继承判定覆盖拦截类和复核过期两类：base 上就有的进 deliver 的 inheritedContext（维护项），本任务造成的过期进 staleContext（提示）
 - Pitfall: record-context-review 接受仓库相对写法并可重复多选；全部解析成功才一次写入，失败时列出可复核的条目
 
 ## core-gates — init/sync/doctor/verify/contract/enforcement 的通用基础
@@ -223,3 +259,5 @@
 - Tests: `test/**`
 - Checks: `test`, `typecheck`
 - Pitfall: package 声明 Node >=18，runtime 依赖不得偷偷抬高版本下限；发布包要用真实 Node 18 跑 CLI smoke
+- Pitfall: .github/workflows/ci.yml 是 PR 门禁：typecheck、test、build，再用刚构建的 CLI 跑本仓的 ci；它没法在本机跑，改完至少让 test/workflows.test.ts 通过，并把每条命令在本机跑一遍
+- Pitfall: 测试不依赖宿主的 git：test/git-sandbox.ts 在导入时把 HOME、XDG_CONFIG_HOME、git 全局 / 系统配置和模板目录换成测试自己的，并去掉其余 GIT_* 变量；test/git-sandbox.test.ts 在有敌意的宿主环境里重跑一组测试来证明

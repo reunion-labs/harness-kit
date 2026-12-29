@@ -1,7 +1,8 @@
+import "./git-sandbox";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -123,7 +124,7 @@ test("thin Stop without SessionStart asks for deliver, never a new session", () 
   assert.doesNotMatch(JSON.parse(cursor.stdout).followup_message, /Start a new agent session/);
 });
 
-test("execute-mode Stop applies deliver's inherited context-freshness rule", () => {
+test("execute-mode Stop applies deliver's context-freshness rules: inherited and stale reviews pass, a missing source blocks", () => {
   const repo = fixture(`${MANIFEST}knowledge:
   - path: knowledge/policy.md
     authority: policy
@@ -149,11 +150,38 @@ test("execute-mode Stop applies deliver's inherited context-freshness rule", () 
   assert.equal(allowed.status, 0, allowed.stderr);
   assert.equal(allowed.stdout.trim(), "", allowed.stdout);
 
-  // Touching the bound source inside the session makes the staleness this session's work.
+  // Touching the bound source inside the session makes the stale review this session's own.
+  // A stale review is advisory: the Stop still passes.
   write(repo, "package.json", '{ "name": "fixture", "version": "1.0.2" }\n');
+  const own = hook(repo, "codex", "stop", payload, executeEnv);
+  assert.equal(own.status, 0, own.stderr);
+  assert.equal(own.stdout.trim(), "", own.stdout);
+
+  // Removing the bound source is not: a review cannot stand on a missing file, and that still blocks.
+  rmSync(join(repo, "package.json"));
   const blocked = hook(repo, "codex", "stop", payload, executeEnv);
   assert.equal(JSON.parse(blocked.stdout).decision, "block");
   assert.match(JSON.parse(blocked.stdout).reason, /knowledge:agents:knowledge\/policy\.md/);
+});
+
+test("execute-mode Stop blocks when a reviewed knowledge document was deleted, with or without an authority", () => {
+  for (const declaration of ["    authority: policy\n    binds: [package.json]\n", "    binds: [package.json]\n"]) {
+    const repo = fixture(`${MANIFEST}knowledge:\n  - path: knowledge/policy.md\n${declaration}`);
+    write(repo, "package.json", '{ "name": "fixture", "version": "1.0.0" }\n');
+    write(repo, ".agents/knowledge/policy.md", "# Policy\n");
+    const review = spawnSync(TSX, [CLI, "record-context-review", "--repo", repo, "--path", "knowledge/policy.md", "--reason", "fixture"], { encoding: "utf8" });
+    assert.equal(review.status, 0, review.stderr + review.stdout);
+    commit(repo, "reviewed policy");
+
+    const executeEnv = { HARNESS_KIT_STOP_MODE: "execute" };
+    const payload = { session_id: "deleted-document" };
+    assert.equal(hook(repo, "codex", "session-start", payload, executeEnv).status, 0);
+    // The session deletes the document its review covers: not a stale review, there is nothing left to review.
+    rmSync(join(repo, ".agents/knowledge/policy.md"));
+    const blocked = hook(repo, "codex", "stop", payload, executeEnv);
+    assert.equal(JSON.parse(blocked.stdout).decision, "block", declaration + blocked.stdout + blocked.stderr);
+    assert.match(JSON.parse(blocked.stdout).reason, /knowledge:agents:knowledge\/policy\.md: 已复核的知识文档不存在/, declaration);
+  }
 });
 
 function evidenceJson(repo: string): any {

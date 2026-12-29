@@ -15,6 +15,7 @@ import {
 import { MANIFEST_REL, type Manifest } from "./manifest";
 import {
   inheritedContextKeys,
+  isStaleReview,
   parseState,
   readState,
   STATE_REL,
@@ -267,8 +268,8 @@ export function movedStampEvidence(repoInput: string, scope: ChangeScope): Valid
 }
 
 /**
- * Keys of blocking context-freshness issues that already existed on the task
- * base (see inheritedContextKeys). The base manifest and review state are read
+ * Keys of blocking and stale-review context-freshness issues that already
+ * existed on the task base (see inheritedContextKeys). The base manifest and review state are read
  * from the resolved base commit; anything unreadable keeps every issue task-scoped.
  */
 export function inheritedContextIssueKeys(
@@ -277,7 +278,7 @@ export function inheritedContextIssueKeys(
   issues: readonly ContextFreshnessIssue[],
   base: string,
 ): Set<string> {
-  if (!issues.some((issue) => issue.severity === "blocking")) return new Set();
+  if (!issues.some((issue) => issue.severity === "blocking" || isStaleReview(issue))) return new Set();
   const changes = collectChanges(repo, base, { mode: "exact" });
   if (!changes.resolvedBase) return new Set();
   const manifestText = readFileAtCommit(repo, changes.resolvedBase, MANIFEST_REL);
