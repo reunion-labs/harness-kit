@@ -1,4 +1,5 @@
 import picomatch from "picomatch";
+import { whitespaceOnlyCheck } from "./diff-check";
 import type { Manifest, Module } from "./manifest";
 import { sha256 } from "./util";
 
@@ -13,6 +14,7 @@ export type GapKind =
   | "module-without-tests" // an affected module declares no `tests` glob
   | "missing-test-touch" // module prod changed but none of its test files were touched
   | "no-checks-selected" // there were changes, but no check resolved to run
+  | "no-behavior-check" // an unowned change only whitespace checks looked at, with no test to run: blocking for code, advisory otherwise
   | "diff-unavailable"
   | "manifest-invalid"
   | "selected-check-not-run"
@@ -40,7 +42,7 @@ export interface PlanNote {
 
 export interface SelectedCheck {
   id: string; // capability verb
-  reason: string; // why it was selected (module:<name> | profile:<id> | gate:<id> | script:<path> | always | no_match)
+  reason: string; // why it was selected (module:<name> | profile:<id> | gate:<id> | script:<path> | always | no_match | untested)
 }
 
 export interface Plan {
@@ -99,6 +101,69 @@ export const HARNESS_COVERED_GLOBS = [
 ] as const;
 const harnessCovered = picomatch([...HARNESS_COVERED_GLOBS], { dot: true });
 
+/**
+ * Paths with nothing a check could execute: prose documents, the conventional
+ * licence / notice / changelog files, and Git or editor metadata. A change no
+ * module owns that is made only of these is judged by whatever `no_match`
+ * selects, a whitespace check included. Every other unowned file is presumed
+ * to be code (see UNTESTED_FALLBACK). The list is deliberately short: `.txt`
+ * is not on it (`requirements.txt`, `CMakeLists.txt`), and neither is any
+ * configuration format, because those change what the code does. A repository
+ * that has more such files says so with a module that owns them.
+ */
+export const INERT_PATH_GLOBS = [
+  "**/*.{md,mdx,markdown,rst,adoc}",
+  "**/{LICENSE,LICENCE,COPYING,NOTICE,AUTHORS,CONTRIBUTORS,CHANGELOG,CODEOWNERS}",
+  "**/{LICENSE,LICENCE,COPYING,NOTICE,AUTHORS,CONTRIBUTORS,CHANGELOG}.txt",
+  "**/{.gitignore,.gitattributes,.gitkeep,.editorconfig,.mailmap}",
+] as const;
+const inertPath = picomatch([...INERT_PATH_GLOBS], { dot: true, nocase: true });
+
+/**
+ * Paths that are not code either, but can change what code does: plain text,
+ * data and configuration formats, dotfile configuration, lock files, images.
+ * With a test capability a change to them runs the tests like any other
+ * unowned file. Without one there is nothing to run: they are accepted on the
+ * whitespace check, with an advisory that says no test ran, and only code is
+ * refused. A file neither list names counts as code (`Makefile`, `Dockerfile`,
+ * a script without an extension, a language this does not know): refusing a
+ * file that was not code costs one declaration in the manifest, accepting
+ * code nothing tested is the defect this rule exists for.
+ */
+export const NON_CODE_PATH_GLOBS = [
+  "**/*.{txt,text}",
+  "**/*.{json,jsonc,json5,yaml,yml,toml,ini,cfg,conf,properties,xml,csv,tsv,lock}",
+  "**/.*rc",
+  "**/.*ignore",
+  "**/{.env,.env.*}",
+  "**/{.*-version,.tool-versions}",
+  "**/*.{png,jpg,jpeg,gif,webp,ico,svg,pdf}",
+] as const;
+// CMakeLists.txt is a build script that happens to end in .txt.
+const nonCodePath = picomatch([...NON_CODE_PATH_GLOBS], { dot: true, nocase: true, ignore: ["**/CMakeLists.txt"] });
+
+/**
+ * The capability that judges code no module owns when every selected check
+ * only looks at whitespace: the repository's own `test` command.
+ */
+export const UNTESTED_FALLBACK = "test";
+
+/** True when this capability can run automatically and says more than "the whitespace is clean". */
+function judgesBehavior(m: Manifest, verb: string): boolean {
+  const capability = m.capabilities?.[verb];
+  return typeof capability?.run === "string" && !capability.mutating && !capability.background && !whitespaceOnlyCheck(capability.run);
+}
+
+/**
+ * The check a manifest offers a change that only whitespace checks were
+ * selected for, or null. No other capability is guessed: which one says "the
+ * code works" (a build? a linter? `setup`?) differs per repository, so the
+ * manifest has to name it.
+ */
+export function untestedFallback(m: Manifest): string | null {
+  return judgesBehavior(m, UNTESTED_FALLBACK) ? UNTESTED_FALLBACK : null;
+}
+
 function normalizeScriptPath(token: string): string {
   return token.replace(/^['"]|['"]$/g, "").replace(/^\.\//, "").replace(/\/+$/, "");
 }
@@ -113,6 +178,23 @@ function capabilityScriptPaths(run: string): string[] {
     .split(/[\s;&|()<>]+/)
     .map(normalizeScriptPath)
     .filter((token) => token.includes("/") && !token.startsWith("-") && !token.includes("$") && !token.startsWith("/") && !token.includes(".."));
+}
+
+/**
+ * What doctor says about a manifest whose `no_match` can only look at
+ * whitespace and that has no test capability to fall back to: code no module
+ * owns is then never accepted. null when a real check or the fallback exists.
+ */
+export function noBehaviorCheckWarning(m: Manifest): string | null {
+  const defaults = m.validation?.defaults;
+  const noMatch = defaults?.no_match ?? [];
+  if (!noMatch.length || [...noMatch, ...(defaults?.always ?? [])].some((verb) => judgesBehavior(m, verb))) return null;
+  if (untestedFallback(m)) return null;
+  return (
+    `validation.defaults.no_match (${noMatch.join(", ")}) only looks at whitespace and no runnable \`${UNTESTED_FALLBACK}\` capability is declared: ` +
+    `a code change that maps to no module is not accepted (no-behavior-check). Declare the repository's real test command as capabilities.${UNTESTED_FALLBACK}, ` +
+    "or list the capability that runs its tests in no_match"
+  );
 }
 
 /** True if any glob in `globs` matches `file`. Empty globs never match. */
@@ -253,6 +335,23 @@ export function planChecks(m: Manifest, input: Array<string | PlannedChange>, op
     }
   }
 
+  // Code no module owns, with nothing selected but whitespace checks: the
+  // starter's `no_match: [diff_check]` used to accept it with the tests
+  // failing. Run the repository's own test command; without one, no check can
+  // say the change works. A module's declared checks, a real check in
+  // `no_match` / `always`, and a profile are the manifest's own word and stay
+  // as they are; so does a plan with no check at all (no-checks-selected).
+  const untested = profile ? [] : unmapped.filter((file) => !inertPath(file));
+  let unjudged: string[] = []; // code that no check can judge: refused
+  let unrun: string[] = []; // not code, and no test exists to run for it: accepted, and said
+  if (untested.length && checks.length && !checks.some((check) => judgesBehavior(m, check.id))) {
+    if (untestedFallback(m)) add(UNTESTED_FALLBACK, "untested");
+    else {
+      unjudged = untested.filter((file) => !nonCodePath(file));
+      if (!unjudged.length) unrun = untested;
+    }
+  }
+
   // ── gaps ────────────────────────────────────────────────────────────────
   if (modulesWithOwns.length === 0) {
     gaps.push({
@@ -335,6 +434,28 @@ export function planChecks(m: Manifest, input: Array<string | PlannedChange>, op
       where: shown + (advisoryUnmapped.length > 8 ? ` …(+${advisoryUnmapped.length - 8})` : ""),
       why: "这些改动文件不属于任何模块的 owns，未纳入影响面",
       suggestion: "若属于已有模块，补其 owns；若是新模块，在 modules[] 声明 owns/tests/checks",
+      severity: "advisory",
+    });
+  }
+
+  const listed = (files: string[]) => files.slice(0, 8).join(", ") + (files.length > 8 ? ` …(+${files.length - 8})` : "");
+  if (unjudged.length) {
+    gaps.push({
+      kind: "no-behavior-check",
+      where: listed(unjudged),
+      why: `这些改动不属于任何模块，选中的检查（${checks.map((check) => check.id).join(", ")}）只看空白字符，manifest 里也没有可自动运行的 ${UNTESTED_FALLBACK} capability：没有任何检查能说明这些改动是对的`,
+      suggestion:
+        `在 .agents/manifest.yaml 把仓库真实的测试命令声明为 capabilities.${UNTESTED_FALLBACK}（未命中模块的代码改动会自动跑它）；` +
+        "测试命令已经声明成别的 capability 时，把它写进 validation.defaults.no_match；确实没有可执行内容的文件，建一个 owns 它们的模块并声明它的 checks。改完跑 sync 再重新 deliver",
+      severity: "blocking",
+    });
+  } else if (unrun.length) {
+    // Accepted, as before this rule existed, but not in silence: nothing tested it.
+    gaps.push({
+      kind: "no-behavior-check",
+      where: listed(unrun),
+      why: `这些改动不属于任何模块，也不是代码（纯文本、数据或配置）；manifest 里没有可自动运行的 ${UNTESTED_FALLBACK} capability，所以只做了空白检查（${checks.map((check) => check.id).join(", ")}），没有跑过任何测试`,
+      suggestion: `把仓库真实的测试命令声明为 capabilities.${UNTESTED_FALLBACK} 后，这类改动会自动跑它`,
       severity: "advisory",
     });
   }

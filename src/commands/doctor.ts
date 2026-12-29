@@ -8,6 +8,7 @@ import { lockedHarnessVersion, repoHarnessInvocation } from "../harness-cli";
 import { inspectAgentHookStatus } from "../hook-status";
 import { loadManifest, validateManifest, type Manifest } from "../manifest";
 import { inspectManagedFiles } from "../managed-files";
+import { noBehaviorCheckWarning } from "../planner";
 import { agentsMdSize, renderTargets } from "../render";
 import { inspectContextFreshness, readState, resolveKnowledgePath, type ContextFreshnessIssue } from "../state";
 import { isHarnessGenerated } from "../adoption";
@@ -99,6 +100,9 @@ export function doctorCmd(repo: string, opts: DoctorOpts = {}): number {
   }
   // The same kind of vacuous pass for a check: a base-less `git diff --check`.
   for (const id of capabilitiesWithoutDiffBase(m)) warn(diffCheckWithoutBaseMessage(id));
+  // And the fallback that can only look at whitespace, with no test to run instead.
+  const unjudged = noBehaviorCheckWarning(m);
+  if (unjudged) warn(unjudged);
   // Map rot, per glob: one dead owns glob is a path whose changes can never
   // select its module; a dead tests glob can never satisfy test_touch. Matching
   // uses the planner's own picomatch semantics over one repository listing.

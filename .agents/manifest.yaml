@@ -173,6 +173,7 @@ modules:
       - 保持纯函数：不碰 git / fs / 进程，只做 glob 匹配，方便单测
       - HARNESS_COVERED_GLOBS（.agents/**、生成入口、install-hooks 写的客户端配置）由 verify 判定，不算 unmapped / required-unmapped，全是这类路径的改动也不报 no-checks-selected；它们只免检、不挑选检查，模块仍可 owns 它们来加检查；manifest 的 validation.ci_configs（具体路径，不是 glob）同样算 Harness 路径
       - 改动的文件被可自动执行的 capability 的 run 命令引用时（脚本或目录前缀）选中该 capability；mutating / background 不选，manifest 里没当作 check 用到的 capability（setup、开发态启动器、发布脚本）也不选
+      - 未命中模块的非文档改动，选出的 checks 全是空白检查（git diff --check）时追加 capabilities.test（reason=untested）；没有可自动运行的 test 时不猜别的命令：改动里有代码报 blocking 的 no-behavior-check，只有纯文本、数据、配置（NON_CODE_PATH_GLOBS）时照 0.10.0 通过并带 advisory 的 no-behavior-check（deliver 打一行 WARN：只做了空白检查、没跑测试）；两张名单都没列到的文件按代码算，名单只能加“肯定不是代码”的格式。只在这个条件下生效：模块 checks、真实的 no_match / always、profile、纯文档或元数据改动的计划必须与 0.10.0 逐字节相同（计划指纹绑着戳），也不得让 0.10.0 拦下的改动变成通过
   - name: git-diff
     role: 安全收集 committed / staged / unstaged / untracked 改动并生成指纹
     entry: ["src/git.ts"]
@@ -292,7 +293,7 @@ modules:
       - 引用闭包只把找不到仓内文件的纯路径提及降级为 unresolved（进 candidate hash、apply 时重比）；链接 / @import 缺失或在仓外、以及存在但不安全的目标仍 fail closed
       - 生成物判定统一走 isHarnessGenerated（生成标记开头或精确 CLAUDE.md stub），不要再各处写 startsWith(marker)
       - sync --adopt-existing 必须带 candidate+audit，只要会写入就核对回执，没有 legacy 入口也一样；只有纯 no-op 跳过
-      - init 起步 manifest 按 go.mod / Cargo.toml / package.json 推断，不得退回固定 JS 模板；默认带 diff_check + validation.defaults.no_match
+      - init 起步 manifest 按 go.mod / Cargo.toml / package.json 推断，不得退回固定 JS 模板；默认带 diff_check + validation.defaults.no_match；diff_check 只看空白，未映射的代码改动靠 capabilities.test 判定，没检测到 test 时 init 必须提示声明
   - name: repository-upgrade
     role: 平台无关的版本迁移规划、确定性状态与事务应用
     entry: ["src/upgrade.ts", "src/commands/upgrade.ts"]
@@ -331,6 +332,7 @@ modules:
     pitfalls:
       - verify --json 对 repo-controlled matcher/文件系统异常也必须只输出一份结构化失败报告
       - accept-contract 必须先校验 manifest，基线只能写 .agents/contracts 的安全普通文件
+      - 契约快照漂移的下一步是 accept-contract-changes（required | agent，commands 是可直接执行的 accept-contract --repo . --id <id>），不是重跑；deliver 的文本 NEXT 把它排在重跑之前，结构化 nextActions 原样带上 verify 的这一项
       - doctor 的影响面 glob 检查用 planner 同款 picomatch（含点目录）逐个求值，owns 与 tests 的单个 glob 零命中都要报
       - verify 给 invariant / contract 的 check 注入任务 diff（snapshot 不注入）；verify / doctor 报 ERR 时 nextActions 必须有 required 项，不能显示 nothing required；说明性信息要放在 NEXT ACTIONS 之前
       - validation.ci_configs 免掉了 unmapped，所以 verify 必须检查它们：每个文件都存在，且至少一个还有 harness-kit … ci 调用（文本匹配）
