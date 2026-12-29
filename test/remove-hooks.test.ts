@@ -2,7 +2,7 @@ import "./git-sandbox";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -266,6 +266,148 @@ test("a config that cannot be read as the client reads it is never edited: an er
   assert.match(removed.output, /1 item\(s\) of harness-kit's could not be removed/);
 });
 
+// JSON.parse keeps only the last of two members with one name. Read that way, each of these
+// files holds "nothing but harness-kit's entries", while somebody's hook sits in the other member.
+const FOREIGN_GROUP = '{ "hooks": [ { "type": "command", "command": "echo foreign" } ] }';
+
+test("claude: a settings file with two members of one name is not edited; with harness-kit's entry in it that is exit 1", () => {
+  const scratch = freshRepo();
+  assert.equal(install(scratch, { stop: true, agents: ["claude"] }).code, 0);
+  const installed = read(scratch, ".claude/settings.json");
+  assert.ok(installed.startsWith('{\n  "hooks": {\n    "SessionStart": ['), installed);
+  const twoStops = installed.replace('  "hooks": {\n', `  "hooks": {\n    "Stop": [ ${FOREIGN_GROUP} ],\n`);
+  const shapes: Array<[what: string, text: string, where: RegExp]> = [
+    ["two top-level hooks, the first one somebody's", installed.replace("{\n", `{\n  "hooks": { "Stop": [ ${FOREIGN_GROUP} ] },\n`), /two members are named "hooks" at the top level/],
+    ["two Stop lists in hooks, the first one somebody's", twoStops, /two members are named "Stop" in hooks/],
+    ["the same next to a permissions key", twoStops.replace("{\n", '{\n  "permissions": { "allow": ["Bash(ls:*)"] },\n'), /two members are named "Stop" in hooks/],
+  ];
+  for (const [what, text, where] of shapes) {
+    // The trap: parsed, somebody's hook is not there at all.
+    assert.equal(JSON.stringify(JSON.parse(text)).includes("echo foreign"), false, what);
+    const repo = freshRepo();
+    assert.equal(install(repo, { stop: true, agents: ["claude"] }).code, 0);
+    write(repo, ".claude/settings.json", text);
+    const before = tree(repo);
+    const removed = remove(repo, { stop: true, agents: ["claude"] });
+    assert.equal(removed.code, 1, `${what}\n${removed.output}`);
+    assert.equal(read(repo, ".claude/settings.json"), text, `${what}: the file is byte for byte what it was`);
+    assert.deepEqual(tree(repo), before, what);
+    assert.match(removed.output, /^  ERR  not removed  \.claude\/settings\.json: .*and JSON readers keep only one of them, yet it mentions the harness-kit runner; the file was not changed: fix it or take the entry out by hand$/m, what);
+    assert.match(removed.output, where, what);
+    // The runner its entry calls stays too.
+    assert.match(removed.output, /^       kept     \.agents\/hooks\/harness-agent-hook\.sh: still called by \.claude\/settings\.json$/m, what);
+    assert.doesNotMatch(removed.output, /^  OK   removed  /m, what);
+  }
+});
+
+test("cursor and unrelated positions: any two members of one name refuse the file; without harness-kit's entry it is simply left alone", () => {
+  // Cursor: two stop lists, the first one somebody's.
+  const cursor = freshRepo();
+  assert.equal(install(cursor, { stop: true, agents: ["cursor"] }).code, 0);
+  const twoStops = read(cursor, ".cursor/hooks.json").replace('  "hooks": {\n', '  "hooks": {\n    "stop": [ { "command": "echo foreign" } ],\n');
+  assert.equal(JSON.stringify(JSON.parse(twoStops)).includes("echo foreign"), false);
+  write(cursor, ".cursor/hooks.json", twoStops);
+  const cursorBefore = tree(cursor);
+  const refused = remove(cursor, { stop: true, agents: ["cursor"] });
+  assert.equal(refused.code, 1, refused.output);
+  assert.deepEqual(tree(cursor), cursorBefore);
+  assert.match(refused.output, /^  ERR  not removed  \.cursor\/hooks\.json: two members are named "stop" in hooks, and JSON readers keep only one of them, yet it mentions the harness-kit runner/m);
+
+  // The duplicate is nowhere near the hooks. The file still means different things to different readers, so it is not edited.
+  const unrelated = freshRepo();
+  assert.equal(install(unrelated, { stop: true, agents: ["claude"] }).code, 0);
+  const doubled = read(unrelated, ".claude/settings.json").replace("{\n", '{\n  "permissions": { "allow": ["Bash(ls:*)"], "allow": ["Bash(cat:*)"] },\n');
+  write(unrelated, ".claude/settings.json", doubled);
+  const unrelatedBefore = tree(unrelated);
+  const elsewhere = remove(unrelated, { stop: true, agents: ["claude"] });
+  assert.equal(elsewhere.code, 1, elsewhere.output);
+  assert.deepEqual(tree(unrelated), unrelatedBefore);
+  assert.match(elsewhere.output, /^  ERR  not removed  \.claude\/settings\.json: two members are named "allow" in permissions, and JSON readers keep only one of them, yet it mentions the harness-kit runner/m);
+
+  // The same file without any entry of harness-kit's: nothing to remove, nothing touched, exit 0.
+  const never = freshRepo();
+  const theirs = '{\n  "permissions": { "allow": ["Bash(ls:*)"], "allow": ["Bash(cat:*)"] },\n  "hooks": { "Stop": [ { "hooks": [ { "type": "command", "command": "echo foreign" } ] } ] }\n}\n';
+  write(never, ".claude/settings.json", theirs);
+  const left = remove(never, { stop: true, agents: ["claude"] });
+  assert.equal(left.code, 0, left.output);
+  assert.equal(read(never, ".claude/settings.json"), theirs);
+  assert.match(left.output, /^       kept     \.claude\/settings\.json: two members are named "allow" in permissions, and JSON readers keep only one of them; left untouched$/m);
+});
+
+test("a runner path written with escaped slashes is still the runner: refused with a duplicate, removed without one", () => {
+  // Some serializers write "/" as "\/". To a JSON reader that is the same command.
+  const scratch = freshRepo();
+  assert.equal(install(scratch, { stop: true, agents: ["claude"] }).code, 0);
+  const escaped = read(scratch, ".claude/settings.json").replaceAll("/", "\\/");
+  assert.ok(escaped.includes(RUNNER.replaceAll("/", "\\/")) && !escaped.includes(RUNNER), escaped);
+  assert.deepEqual(JSON.parse(escaped), JSON.parse(read(scratch, ".claude/settings.json")));
+
+  const doubled = freshRepo();
+  assert.equal(install(doubled, { stop: true, agents: ["claude"] }).code, 0);
+  const text = escaped.replace('  "hooks": {\n', `  "hooks": {\n    "Stop": [ ${FOREIGN_GROUP} ],\n`);
+  write(doubled, ".claude/settings.json", text);
+  const before = tree(doubled);
+  const refused = remove(doubled, { stop: true, agents: ["claude"] });
+  assert.equal(refused.code, 1, refused.output);
+  assert.deepEqual(tree(doubled), before);
+  assert.match(refused.output, /^  ERR  not removed  \.claude\/settings\.json: two members are named "Stop" in hooks, .*yet it mentions the harness-kit runner/m);
+  // The runner its entry calls is not deleted from under it.
+  assert.match(refused.output, /^       kept     \.agents\/hooks\/harness-agent-hook\.sh: still called by \.claude\/settings\.json$/m);
+  assert.equal(existsSync(join(doubled, RUNNER)), true);
+
+  // Without the duplicate the same spelling is read as the client reads it, and the entries go.
+  const plain = freshRepo();
+  assert.equal(install(plain, { stop: true, agents: ["claude"] }).code, 0);
+  write(plain, ".claude/settings.json", escaped);
+  const removed = remove(plain, { stop: true, agents: ["claude"] });
+  assert.equal(removed.code, 0, removed.output);
+  assert.equal(existsSync(join(plain, ".claude/settings.json")), false);
+  assert.equal(existsSync(join(plain, RUNNER)), false);
+});
+
+test("codex: when .codex/hooks.json is refused, config.toml stays and says that is why", () => {
+  const repo = freshRepo();
+  assert.equal(install(repo, { stop: true, agents: ["codex"] }).code, 0);
+  const config = read(repo, ".codex/config.toml");
+  // Somebody's hooks only, with two members of one name: nothing of harness-kit's is in the file.
+  const theirs = `{\n  "hooks": { "Stop": [ ${FOREIGN_GROUP} ], "Stop": [ ${FOREIGN_GROUP} ] }\n}\n`;
+  write(repo, ".codex/hooks.json", theirs);
+  const removed = remove(repo, { stop: true, agents: ["codex"] });
+  assert.equal(removed.code, 0, removed.output);
+  assert.equal(read(repo, ".codex/hooks.json"), theirs);
+  assert.equal(read(repo, ".codex/config.toml"), config);
+  assert.match(removed.output, /^       kept     \.codex\/hooks\.json: two members are named "Stop" in hooks, and JSON readers keep only one of them; left untouched$/m);
+  assert.match(
+    removed.output,
+    /^       kept     \.codex\/config\.toml: `\[features\] hooks = true`: \.codex\/hooks\.json was left untouched \(two members are named "Stop" in hooks, and JSON readers keep only one of them\), so whether Codex still needs it cannot be told$/m,
+  );
+});
+
+test("the user-level hooks.json with two members of one name is not edited, and the dispatcher it may still call stays", () => {
+  const { a, codexHome } = codexFixture(null);
+  withCodexHome(codexHome, () => {
+    assert.equal(install(a, { stop: true, agents: ["codex"], allowUserDispatcher: true }).code, 0);
+    const doubled = read(codexHome, "hooks.json").replace("{\n", `{\n  "hooks": { "Stop": [ ${FOREIGN_GROUP} ] },\n`);
+    assert.equal(JSON.stringify(JSON.parse(doubled)).includes("echo foreign"), false);
+    writeFileSync(join(codexHome, "hooks.json"), doubled);
+    const before = tree(codexHome);
+
+    // Without the flag the user directory is not written to anyway; this worktree is unregistered.
+    const plain = remove(a, { stop: true, agents: ["codex"] });
+    assert.equal(plain.code, 0, plain.output);
+    assert.deepEqual(tree(codexHome), before);
+
+    // Asked to remove it: the file cannot be edited safely, so that request fails and nothing changes.
+    const asked = remove(a, { stop: true, agents: ["codex"], allowUserDispatcher: true });
+    assert.equal(asked.code, 1, asked.output);
+    assert.deepEqual(tree(codexHome), before);
+    assert.match(asked.output, new RegExp(`^  ERR  not removed  ${join(codexHome, "hooks.json").replace(/[.]/g, "\\.")}: two members are named "hooks" at the top level, and JSON readers keep only one of them, yet it names the harness-kit dispatcher; the file was not changed`, "m"));
+    assert.match(asked.output, new RegExp(`^       kept     ${join(codexHome, DISPATCHER).replace(/[.]/g, "\\.")}: .*still has an entry that names it`, "m"));
+    // Nothing was taken out, so nothing is said about other repositories losing their hooks.
+    assert.doesNotMatch(asked.output, /no longer run harness-kit hooks/);
+  });
+});
+
 test("a config behind a symlink is never written through: kept when it holds nothing of harness-kit's, an error when it does", () => {
   const repo = freshRepo();
   const elsewhere = mkdtempSync(join(tmpdir(), "hk-remove-dotfiles-"));
@@ -382,6 +524,76 @@ test("native Git hooks shared with linked worktrees are removed only with the sa
   assert.match(allowed.output, /harness-kit's pre-push hook \(for all 2 worktrees\)/);
   // Nothing of harness-kit's left: no acknowledgement is needed to find that out.
   assert.equal(remove(main, { git: true }).code, 0);
+});
+
+test("a hooks directory that is a link to a place outside the repository counts as shared when removing", () => {
+  const repo = freshRepo();
+  assert.equal(install(repo, { git: true }).code, 0);
+  // The hooks directory lives elsewhere and is linked in, as a team-wide or machine-wide hooks directory would be.
+  const shared = realpathSync(mkdtempSync(join(tmpdir(), "hk-remove-shared-hooks-")));
+  for (const name of ["pre-commit", "pre-push"]) renameSync(join(repo, ".git", "hooks", name), join(shared, name));
+  writeFileSync(join(shared, "commit-msg"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  assert.deepEqual(readdirSync(join(repo, ".git", "hooks")), []);
+  execFileSync("rmdir", [join(repo, ".git", "hooks")]);
+  symlinkSync(shared, join(repo, ".git", "hooks"));
+  const before = tree(shared);
+
+  // git lists one worktree, so the worktree count says nothing; where the directory really is does.
+  const refused = remove(repo, { git: true });
+  assert.equal(refused.code, 1, refused.output);
+  assert.deepEqual(tree(shared), before);
+  assert.match(
+    refused.output,
+    new RegExp(`^  ERR  not removed  .*pre-commit: this hooks directory is a link to ${shared}, outside the repository's Git directory, so other repositories may share it; removing it changes all of them\\. Pass --allow-shared-git-hooks to do that$`, "m"),
+  );
+
+  const allowed = remove(repo, { git: true, allowSharedGitHooks: true });
+  assert.equal(allowed.code, 0, allowed.output);
+  assert.deepEqual(Object.keys(tree(shared)), ["commit-msg"], "only the marked hooks went; somebody's commit-msg is still there");
+  assert.match(allowed.output, new RegExp(`harness-kit's pre-push hook \\(in the shared directory ${shared}\\)`));
+
+  // A link that stays inside the repository's own Git directory is not shared.
+  const inside = freshRepo();
+  assert.equal(install(inside, { git: true }).code, 0);
+  renameSync(join(inside, ".git", "hooks"), join(inside, ".git", "hooks-real"));
+  symlinkSync("hooks-real", join(inside, ".git", "hooks"));
+  const own = remove(inside, { git: true });
+  assert.equal(own.code, 0, own.output);
+  assert.deepEqual(readdirSync(join(inside, ".git", "hooks-real")), []);
+});
+
+test("--remove --agents without --stop is refused: bare --remove would take the native Git hooks out as well", () => {
+  const repo = freshRepo();
+  const run = (...args: string[]) => spawnSync(TSX, [CLI, "install-hooks", "--repo", repo, ...args], { encoding: "utf8" });
+  assert.equal(run("--git").status, 0);
+  assert.equal(run("--stop", "--agents", "claude").status, 0);
+  const before = tree(repo);
+  const hooks = readdirSync(join(repo, ".git", "hooks")).sort();
+  assert.deepEqual(hooks, ["pre-commit", "pre-push"]);
+
+  const refused = run("--remove", "--agents", "claude");
+  assert.equal(refused.status, 1);
+  assert.equal(refused.stdout, "");
+  assert.equal(
+    refused.stderr,
+    "  ERR  --agents selects the clients of --stop: add --stop to remove only their session hooks (--remove without --stop also removes native Git hooks). Nothing was removed\n",
+  );
+  assert.deepEqual(tree(repo), before);
+  assert.deepEqual(readdirSync(join(repo, ".git", "hooks")).sort(), hooks);
+  // The same with --git: --agents still has nothing to select there.
+  assert.equal(run("--remove", "--git", "--agents", "claude").status, 1);
+  assert.deepEqual(readdirSync(join(repo, ".git", "hooks")).sort(), hooks);
+
+  // With --stop it does what was meant: that client's session hooks, and the Git hooks stay.
+  const meant = run("--remove", "--stop", "--agents", "claude");
+  assert.equal(meant.status, 0, meant.stdout + meant.stderr);
+  assert.equal(existsSync(join(repo, ".claude")), false);
+  assert.deepEqual(readdirSync(join(repo, ".git", "hooks")).sort(), hooks);
+
+  // Installing is as it was: --agents without --stop installs native Git hooks and no client config.
+  const installOnly = run("--agents", "claude", "--force");
+  assert.equal(installOnly.status, 0, installOnly.stdout + installOnly.stderr);
+  assert.equal(existsSync(join(repo, ".claude")), false);
 });
 
 /** A repository with two linked worktrees and a temporary CODEX_HOME that already holds somebody's hooks. */

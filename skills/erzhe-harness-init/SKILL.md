@@ -174,7 +174,7 @@ Codex 首次信任用户分发器时，agent 先用一句人话说明：“它�
    升级 Harness 版本用 `upgrade`：先 `upgrade --check`（退出码 2 表示“有可用升级”，不是失败；输出会列出要刷新的 hook runner 和客户端配置），再在干净工作区 `upgrade`。它在同一事务里原位刷新已安装的项目级 hooks，保留第三方条目，不需要再跑 `install-hooks`；只有 linked worktree 里的 Codex 用户分发器例外，按输出的 `install-hooks ... --allow-user-dispatcher` 命令另跑。升级后在**同一会话**里 deliver 并结束一轮即可：会话开始时由旧 runner 记下的 SessionStart，会在新 runner 执行的 Stop 上重新绑定，`hookActive` 照样能证明；只有客户端配置里有第三方 hook 改动时，才需要到新会话里证明。
    upgrade 不改手写文件。manifest 和手写文档里钉着旧版本的命令、旧模板留下的裸 `harness-kit verify`，doctor 会按“文件:行”列出，顺手改掉即可（journal ADR 是历史记录，不检查）。
    删掉模块或注销 knowledge 后，`sync`（或下一次 `upgrade`）会自动删掉它们在 `.agents/.harness-state.json` 里的复核记录，不要手改这个文件。
-2. `derived` knowledge stale → 重读绑定的代码/测试/本地配置，有明确证据才原地更新；`policy` 冲突则修代码，语义不清才问用户。verify / deliver 的 NEXT ACTIONS 会给出一条列出全部待复核项的 `record-context-review` 命令，复核完再运行。复核过期（知识或绑定源在复核后变了）只是提示，这条命令是 recommended，不影响 verify / deliver / ci 的结论；从没复核过的 `authority`、缺失的绑定源、改过的 `authority` 仍然是 required，会让它们失败。
+2. `derived` knowledge stale → 重读绑定的代码/测试/本地配置，有明确证据才原地更新；`policy` 冲突则修代码，语义不清才问用户。verify / deliver 的 NEXT ACTIONS 会给出一条列出全部待复核项的 `record-context-review` 命令，复核完再运行。复核过期（知识或绑定源在复核后变了）只是提示，这条命令是 recommended，不影响 verify / deliver / ci 的结论；从没复核过的 `authority`、缺失的绑定源、改过的 `authority` 仍然是 required，会让它们失败。已复核的知识文档被删掉也会失败，下一步是恢复文档或去掉这条登记，不是记录复核。
 3. 契约 drift → 只有需求和代码证据都表明有意变更才 accept，并写进审查清单；否则升级。
 4. invariant 违规 → 修代码；确认 policy 已变更后才能改规则。
 5. 重跑 `record-context-review`（仅在分析完成后）、`run-checks` 和 `verify` 到绿，列出改了什么、证据、accept 的契约及未动项。

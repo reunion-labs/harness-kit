@@ -12,6 +12,7 @@ import {
 import {
   contextFreshnessActions,
   contextReviewSelector,
+  isTargetMissing,
   reviewClearsIssue,
   STALE_REVIEW_NOTE,
   type HarnessNextAction,
@@ -109,7 +110,12 @@ function nextActions(status: DeliverStatus, report: RunChecksReport | null, cli:
     next.push(
       `re-review stale context, then: ${cli} record-context-review --repo . ${reviewable.map(contextReviewSelector).join(" ")} --reason "<what you re-checked>"`,
     );
-  for (const issue of stale.filter((item) => !reviewClearsIssue(item))) next.push(`fix ${issue.key} in .agents/manifest.yaml: ${issue.reason}`);
+  for (const issue of stale.filter((item) => !reviewClearsIssue(item)))
+    next.push(
+      isTargetMissing(issue)
+        ? `restore ${issue.changedSources.join(", ") || issue.target}, or remove the knowledge entry \`path: ${issue.target}\` from .agents/manifest.yaml and run sync: ${issue.reason}`
+        : `fix ${issue.key} in .agents/manifest.yaml: ${issue.reason}`,
+    );
   if (report) {
     for (const failure of report.failed.slice(0, 5)) {
       next.push(`fix failing check "${failure.id}": ${failure.cmd}`);
@@ -141,6 +147,14 @@ function inheritedContextActions(issues: ContextFreshnessIssue[], base: string, 
       commands: [],
       completion: "verify reports no context freshness issue for this item.",
     };
+    if (isTargetMissing(issue)) {
+      action.title = `Restore the missing context document, or remove its registration: ${issue.target}`;
+      action.reason =
+        `${issue.reason}${changed}. It was already missing on task base ${base}, so it does not block this delivery. ` +
+        "In a dedicated Harness-maintenance change, restore the file, or delete its entry from knowledge in .agents/manifest.yaml and run sync; there is no document left to review.";
+      if (issue.changedSources.length) action.commands.push(`git log -n 5 --oneline -- ${issue.changedSources.map(shellArg).join(" ")}`);
+      return action;
+    }
     if (issue.code === "source-missing") {
       action.title = `Fix missing bound sources: ${issue.target}`;
       action.reason += ` Update its binds/entry in .agents/manifest.yaml first; a review cannot be recorded against missing sources.`;

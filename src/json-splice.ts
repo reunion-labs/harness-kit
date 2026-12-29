@@ -105,6 +105,31 @@ function parse(text: string): Node {
 const pathKey = (path: JsonPath): string => JSON.stringify(path);
 
 /**
+ * The first object, anywhere in `text`, that has two members with one name.
+ * `JSON.parse` silently keeps the last of them, and other readers may keep the
+ * first, so nothing decided from the parsed value holds for such a file: what
+ * looks like "nothing else is in here" may hide the other member. null when
+ * every object's member names are unique.
+ */
+export function findDuplicateJsonMember(text: string): { name: string; path: JsonPath } | null {
+  const visit = (node: Node, path: Array<string | number>): { name: string; path: JsonPath } | null => {
+    if (node.kind === "object") {
+      const seen = new Set<string | number>();
+      for (const child of node.children) {
+        if (seen.has(child.key)) return { name: String(child.key), path };
+        seen.add(child.key);
+      }
+    }
+    for (const child of node.children) {
+      const found = visit(child.value, [...path, child.key]);
+      if (found) return found;
+    }
+    return null;
+  };
+  return visit(parse(text), []);
+}
+
+/**
  * `text` without the values at `paths` (object members by name, array elements
  * by index). A path that names nothing is an error: the caller computed it
  * from this same text. Removing the last child leaves an empty `{}` / `[]`

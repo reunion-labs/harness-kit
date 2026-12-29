@@ -20,6 +20,7 @@ import { inspectAgentHookStatus, type AgentHookStatus } from "../hook-status";
 import { loadManifest, validateManifest, type Manifest } from "../manifest";
 import { inspectManagedFiles } from "../managed-files";
 import { renderTargets } from "../render";
+import { UNEXPECTED_VERIFY_FAILURE } from "../report-text";
 import { inspectContextFreshness, isStaleReview, type ContextFreshnessIssue } from "../state";
 import { markManualVerifyResult } from "../validation-state";
 import { err, info, ok, warn } from "../util";
@@ -476,7 +477,7 @@ export function verifyCmd(repo: string, opts: VerifyOpts = {}): number {
   try {
     return verifyInternal(repo, opts);
   } catch (error) {
-    const message = `unexpected verification failure: ${(error as Error).message}`;
+    const message = `${UNEXPECTED_VERIFY_FAILURE}: ${(error as Error).message}`;
     try {
       if (opts.recordManualEvidence !== false) markManualVerifyResult(repo, false);
     } catch {

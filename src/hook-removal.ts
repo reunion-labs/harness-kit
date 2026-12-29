@@ -1,4 +1,4 @@
-import { removeJsonPaths, type JsonPath } from "./json-splice";
+import { findDuplicateJsonMember, removeJsonPaths, type JsonPath } from "./json-splice";
 
 /**
  * What taking harness-kit's own entries out of one client hook config comes
@@ -19,6 +19,22 @@ export interface HookConfigRemoval {
   otherKeys: string[];
 }
 
+/**
+ * The file is not edited at all, and why: it is not what the client reads as a
+ * hook config, or one of its objects has two members with one name. The
+ * caller reports it; whether that is a failure depends on whether something of
+ * harness-kit's is in the file.
+ */
+export interface HookConfigRefusal {
+  refused: string;
+}
+
+export function isRefusal(plan: HookConfigRemoval | HookConfigRefusal): plan is HookConfigRefusal {
+  return "refused" in plan;
+}
+
+const NOT_A_HOOK_CONFIG: HookConfigRefusal = { refused: "not a JSON object with a `hooks` object" };
+
 export type LifecycleEvent = "session-start" | "stop";
 
 function asObject(value: unknown): Record<string, unknown> | null {
@@ -32,6 +48,21 @@ function parseObject(text: string): Record<string, unknown> | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * Checked before anything is decided from the parsed value. `JSON.parse` keeps
+ * only the last of two members with one name, so with a second `hooks`, a
+ * second `Stop` or a second `command` the parsed value can say "nothing but
+ * ours is in here" about a file that holds somebody's hook. Any duplicate,
+ * anywhere in the file, refuses the whole file: which member a reader takes is
+ * then a guess, and a guess is not a basis for deleting.
+ */
+function duplicateRefusal(text: string): HookConfigRefusal | null {
+  const duplicate = findDuplicateJsonMember(text);
+  if (!duplicate) return null;
+  const where = duplicate.path.length ? `in ${duplicate.path.map((part) => (typeof part === "number" ? `[${part}]` : part)).join(".").replace(/\.\[/g, "[")}` : "at the top level";
+  return { refused: `two members are named ${JSON.stringify(duplicate.name)} ${where}, and JSON readers keep only one of them` };
 }
 
 /**
@@ -85,11 +116,13 @@ function finish(
 export function planGroupStyleRemoval(
   text: string,
   managedIn: (group: Record<string, unknown>, event: LifecycleEvent) => "group" | number[] | null,
-): HookConfigRemoval | null {
+): HookConfigRemoval | HookConfigRefusal {
   const json = parseObject(text);
-  if (!json) return null;
+  if (!json) return NOT_A_HOOK_CONFIG;
+  const duplicate = duplicateRefusal(text);
+  if (duplicate) return duplicate;
   const hooks = json.hooks === undefined ? {} : asObject(json.hooks);
-  if (!hooks) return null;
+  if (!hooks) return NOT_A_HOOK_CONFIG;
   const drop = new Map<string, { whole: number[]; inner: JsonPath[]; managed: number; otherHooks: number }>();
   for (const [event, semantic] of [["SessionStart", "session-start"], ["Stop", "stop"]] as const) {
     const groups = hooks[event];
@@ -122,11 +155,13 @@ export function planGroupStyleRemoval(
  * entries. install-hooks adds `"version": 1` when the file has none, so that
  * key alone is not content worth keeping a file for.
  */
-export function planCursorRemoval(text: string, isManaged: (hook: unknown, event: LifecycleEvent) => boolean): HookConfigRemoval | null {
+export function planCursorRemoval(text: string, isManaged: (hook: unknown, event: LifecycleEvent) => boolean): HookConfigRemoval | HookConfigRefusal {
   const json = parseObject(text);
-  if (!json) return null;
+  if (!json) return NOT_A_HOOK_CONFIG;
+  const duplicate = duplicateRefusal(text);
+  if (duplicate) return duplicate;
   const hooks = json.hooks === undefined ? {} : asObject(json.hooks);
-  if (!hooks) return null;
+  if (!hooks) return NOT_A_HOOK_CONFIG;
   const drop = new Map<string, { whole: number[]; inner: JsonPath[]; managed: number; otherHooks: number }>();
   for (const [event, semantic] of [["sessionStart", "session-start"], ["stop", "stop"]] as const) {
     const entries = hooks[event];
@@ -137,10 +172,16 @@ export function planCursorRemoval(text: string, isManaged: (hook: unknown, event
   return finish(text, json, ["sessionStart", "stop"], drop, (value) => (value.version === 1 ? ["version"] : []));
 }
 
+/** Why a group-style hook config would not be edited at all, or null when it can be read member by member. */
+export function hookConfigRefusal(text: string): string | null {
+  const plan = planGroupStyleRemoval(text, () => null);
+  return isRefusal(plan) ? plan.refused : null;
+}
+
 /** Whether any hook entry, of any event, is left in a group-style or Cursor hook config. Unreadable counts as yes. */
 export function hasHookEntries(text: string): boolean {
   const json = parseObject(text);
-  if (!json) return true;
+  if (!json || findDuplicateJsonMember(text)) return true;
   if (json.hooks === undefined) return false;
   const hooks = asObject(json.hooks);
   return !hooks || Object.values(hooks).some((value) => !Array.isArray(value) || value.length > 0);

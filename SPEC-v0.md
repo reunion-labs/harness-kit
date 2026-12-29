@@ -250,15 +250,20 @@ GAPS 不计入失败，但会打印数量（`verify: OK (N gap(s))`）。配套*
 
   | `code` | 含义 | `severity` | verify / deliver / ci |
   | --- | --- | --- | --- |
-  | `content-changed` | 知识或模块卡的内容在复核后变了 | `advisory` | 只提示，不影响结论 |
+  | `content-changed` | 知识文档还在，内容在复核后变了；或模块卡的内容变了 | `advisory` | 只提示，不影响结论 |
   | `sources-changed` | 绑定的源文件（或 `binds` / `entry` 的列表）在复核后变了 | `advisory` | 只提示，不影响结论 |
   | `review-missing` | 声明了 `authority` 但从没记录过复核 | `blocking` | 失败 |
   | `source-missing` | 绑定的源文件不存在 | `blocking` | 失败 |
+  | `target-missing` | 已有复核，但被复核的知识文档（文件或目录）不存在了 | `blocking` | 失败 |
   | `authority-changed` | 复核之后 `authority` 改了 | `blocking` | 失败 |
   | `orphan-review` | 已复核的 knowledge 还在 manifest 里，但不再声明 `binds` / `authority` | `blocking` | 失败 |
   | `legacy-baseline-changed` / `retired-review` | v0.2 旧基线变化；manifest 已不再声明的 context 留下的记录 | `advisory` | 只提示 |
 
-  复核状态文件读不出来仍然是错误。“只提示”的含义：`verify` 打一行 WARN，写明 `advisory: the recorded review is out of date; this does not change the result`，并给出清除它的命令；退出码、`deliver` 的 `accepted` 和戳、`ci` 的 `passed` 都不受影响。`--json` 里这些问题照旧列在 `context`（`ci` 在 `verify.context`，`deliver` 在 `staleContext`），`code` 不变，`severity` 为 `advisory`；`ci` 另在 `warnings` 里列出。`nextActions` 里对应的动作还是 `record-context-reviews`，`priority` 从 `required` 变成 `recommended`，命令不变；`record-context-review` 之后提示消失。没有“恢复成拦截”的开关。
+  复核状态文件读不出来仍然是错误。
+
+  `target-missing` 和 `content-changed` 的分界是文档还在不在：文档还在、内容变了（哪怕清空了）是复核过期，只提示；文档不存在了不是过期，是复核的对象没了，仍然拦。这种情况下不能再记录复核（`record-context-review` 会报 `context target missing`），所以下一步动作是 required 的 `restore-context-targets`：恢复文档，或者从 manifest 的 `knowledge` 里去掉这条登记再 `sync`。“不存在”和 `record-context-review` 拒绝记录时用的是同一个判定：登记的路径不存在、读不出来，或者既不是文件也不是目录；登记的是目录时，目录里一个文件或链接都没有（只剩空的子目录也算）同样是不存在。Git 不保存空目录，新检出（CI）里这样的目录本来就不在，本地按同一个结论判，免得本地放行、CI 才拦。目录里还有别的文件，只是和复核时不同，是内容变化。只对知识文档有这一类；模块卡的内容就是 manifest 里那条 `modules` 声明，不是文件：入口文件没了是 `source-missing`，声明删掉是 `retired-review`。任务基点上就已经删掉的按继承处理，不拦当前任务；归属只看文档路径有没有被本任务动过（文档在不在和绑定源的内容无关，所以任务改了它 `binds` 的源文件不会把以前的删除算到自己头上），声明或复核记录被本任务改过的仍算本任务的。0.10.0 把这种情况报成 `content-changed`（当时也拦）；0.11.0 起报成 `target-missing`，`code` 的这个变化是有意的。
+
+  “只提示”的含义：`verify` 打一行 WARN，写明 `advisory: the recorded review is out of date; this does not change the result`，并给出清除它的命令；退出码、`deliver` 的 `accepted` 和戳、`ci` 的 `passed` 都不受影响。`--json` 里这些问题照旧列在 `context`（`ci` 在 `verify.context`，`deliver` 在 `staleContext`），`code` 不变，`severity` 为 `advisory`；`ci` 另在 `warnings` 里列出。`nextActions` 里对应的动作还是 `record-context-reviews`，`priority` 从 `required` 变成 `recommended`，命令不变；`record-context-review` 之后提示消失。没有“恢复成拦截”的开关。
   - 为什么：复核过期是门禁自己的记账落后，不是改动有问题。实际使用里 `deliver` 的 needs-work 约一半是复核过期，其中多数只有这一个原因；测试、类型这类真问题只占一成左右。仍然拦的几类是另一回事：没有复核过的 authority、指向不存在文件的绑定、改了方向的 authority，说的不是记录“落后”，而是复核“不成立”。
 - **两档 guardian**：
   - 便宜档（`doctor`，可每日/每次会话跑，确定性）：drift、过期候选、`manual` 技术债。
@@ -319,6 +324,8 @@ GAPS 不计入失败，但会打印数量（`verify: OK (N gap(s))`）。配套*
 | `error` | 没能判定或没能完成 | git 不可用、太旧或执行失败；base 解析不了；浅历史补不齐；状态文件读不出来；命令抛出的其他错误；内部异常 |
 
 判定顺序：退出码 0 就是 `passed`；否则先看是不是命令行有误，再看目录是否被 target 覆盖（不覆盖是 `not-adopted`，在某个 target 内部是 `usage-error`），最后才是各命令自己的 `failed` / `error`。
+
+manifest 无效在每个命令里都是 `failed`，包括命令还没走到校验就被它绊倒的情况（命令抛错、而 manifest 加载或校验不过时，不再分辨这次抛错是不是它引起的，一律按 manifest 无效算）；只有同时还有判断不了的情况（算不出 diff、`--session` 不可用、验收状态读写不了）时，`plan-checks` / `run-checks` / `deliver` 仍是 `error`：例如 `contracts: 5` 会让 `verify` 在校验之前抛错（报告第一条消息以 `unexpected verification failure` 开头，退出码 1，这些都没有变），它的 `outcome` 和 `plan-checks`、`run-checks` 对同一个仓库的结论一样是 `failed`。manifest 有效时的 `unexpected verification failure` 才是 `error`。区分 `failed` / `error` 用到的几段文字（`unexpected verification failure`、`evidence state unavailable`、`validation session invalid`、`validation session not found`、`manifest-invalid`）在 `src/report-text.ts` 里定义，产生它们的命令和判定 `outcome` 的代码共用。
 
 各命令**现有**的退出码（这一节只记录，不改变它们）。列是 `outcome`，格子里是该命令在这种情况下的退出码：
 
@@ -441,12 +448,12 @@ Harness 自己生成、安装或保存的路径（`.agents/**`，包括 check �
 
 **卸载（`install-hooks --remove`，0.11.0 起）**：把 harness-kit 自己装的东西拿掉，别人的东西一个字节不动。只输出给人看的文本，没有 `--json`。
 
-- **范围**：`--remove --stop` 只卸会话 hook（可用 `--agents` 限定客户端）；`--remove --git` 只卸原生 Git hook；只写 `--remove` 两类都卸。和 `--force` 同时给出是错误。
+- **范围**：`--remove --stop` 只卸会话 hook（可用 `--agents` 限定客户端）；`--remove --git` 只卸原生 Git hook；只写 `--remove` 两类都卸。和 `--force` 同时给出是错误。`--agents` 是给 `--stop` 用的：`--remove` 带 `--agents` 却没有 `--stop` 时什么都不删，报用法错误并退出 1（否则会按“两类都卸”把原生 Git hook 也卸掉）。安装模式下 `--agents` 的行为没有变。
 - **认“自己的”**：会话 hook 用安装和 `verify` 的同一套识别（`isInstalledAgentHookCommand`，含旧写法和 `HARNESS_KIT_CMD` 前缀）；原生 Git hook 和 runner 看 harness-kit 的标记。
-- **客户端配置**（`.claude/settings.json`、`.cursor/hooks.json`、`.codex/hooks.json`）：只删自己的条目。删除按 JSON 文本剪除，不重新序列化，所以别人的条目、其他键和它们的缩进逐字节保留。只装过 harness-kit 条目的 hook 数组、`hooks` 对象随条目一起删；文件里没有别的内容了（Cursor 的 `"version": 1` 不算内容）就删掉文件，目录空了也一起删。读不成 JSON 对象的文件、软链接、对象里有重名键的文件都不编辑：里面提到 runner 时报错退出 1，否则原样留下。
+- **客户端配置**（`.claude/settings.json`、`.cursor/hooks.json`、`.codex/hooks.json`）：只删自己的条目。删除按 JSON 文本剪除，不重新序列化，所以别人的条目、其他键和它们的缩进逐字节保留。只装过 harness-kit 条目的 hook 数组、`hooks` 对象随条目一起删；文件里没有别的内容了（Cursor 的 `"version": 1` 不算内容）就删掉文件，目录空了也一起删。读不成 JSON 对象的文件、软链接、任何位置有重名键的文件都不编辑：里面提到 runner 时报错退出 1，否则原样留下。重名键在决定删什么之前、对整份文件检查：`JSON.parse` 只留同名成员里的最后一个，照它判断“没有别的内容了”会把另一个成员里别人的 hook 一起删掉；重名键即使在和 hook 无关的位置（例如 `permissions` 里），这份文件对不同的读取方也是不同的内容，同样不编辑。用户级 `hooks.json` 按同一条规则处理。
 - **`.codex/config.toml`**：只删 `[features]` 下带 harness-kit 标记注释的 `hooks = true`。`.codex/hooks.json` 里还有别人的 hook 时保留并说明；没有标记的设置不动。`[features]` 表头保留，即使表里已经空了：分不清它是安装时追加的还是原来就有的，空表不设置任何东西。只有文件里除了这三行什么都没有时才删文件。
 - **runner**：带 harness-kit 标记，且 `.claude/settings.json`、`.claude/settings.local.json`、`.cursor/hooks.json`、`.codex/hooks.json` 都不再提到它、当前 worktree 也没有 Codex 登记时才删。
-- **原生 Git hook**：只在仓库自己的 hooks 目录里删带标记的 `pre-commit` / `pre-push`。目录被多个 worktree 共用时必须带 `--allow-shared-git-hooks`，否则拒绝并退出 1。
+- **原生 Git hook**：只在仓库自己的 hooks 目录里删带标记的 `pre-commit` / `pre-push`。目录被多个 worktree 共用时必须带 `--allow-shared-git-hooks`，否则拒绝并退出 1。hooks 目录是软链接、解析后的真实路径不在本仓库的 Git 公共目录之内时，也按共用处理（别的仓库可能链到同一个目录，`git worktree list` 看不出来）。这条只约束卸载，安装的行为没有变。
 - **Codex 用户级分发器**：
   - 默认只删当前 worktree 在其 Git 管理目录里的登记，不写 `CODEX_HOME`；没有登记时分发器对这个 worktree 是空操作。输出里说明用户目录留下了什么，并给出一并删除的命令。
   - 带 `--allow-user-dispatcher`（和安装用同一个确认参数）才删 `CODEX_HOME` 里的分发器程序和用户级 `hooks.json` 中完全匹配的两组条目，其余条目逐字节保留。`hooks.json` 里还留着一组提到分发器但不完全匹配的条目（被人改过）时，分发器程序保留并说明，免得 Codex 去调用一个已经删掉的文件。

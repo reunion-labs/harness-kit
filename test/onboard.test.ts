@@ -240,6 +240,10 @@ test("onboard and check-loop say a stale review is advisory, and which review pr
   const { out } = captureStdout(onboardCmd);
   assert.match(out, /复核过期（知识或绑定源在复核后变了）只是提示，这条命令是 recommended，不影响 verify \/ deliver \/ ci 的结论/);
   assert.match(out, /从没复核过的 `authority`、缺失的绑定源、改过的 `authority` 仍然是 required/);
+  // A reviewed document that was deleted blocks too, and the step is not "record the review".
+  assert.match(out, /已复核的知识文档被删掉也会失败，下一步是恢复文档或去掉这条登记，不是记录复核/);
+  assert.match(loop, /已复核的知识文档本身被删掉了/);
+  assert.match(loop, /文档被删掉时不要去记录复核（记不了）：恢复文档，或者从 manifest 里去掉这条登记再 `sync`/);
 });
 
 test("onboard states which clients are frozen, what plain install-hooks installs, and how to take the hooks out", () => {

@@ -458,6 +458,51 @@ test("deliver names the review its own context needs: recommended for a stale on
   assert.ok(blocked.json.errors.some((message: string) => message.includes("knowledge:agents:knowledge/rules.md")));
 });
 
+test("deliver stops on a reviewed document the task deleted, and tells people to restore it or drop the registration", () => {
+  const repo = staleBaseFixture();
+  startTaskRecord({ repo });
+  execFileSync("git", ["rm", "-q", ".agents/knowledge/core.md"], { cwd: repo });
+
+  const { code, json } = captureJson(() => deliverCmd(repo, { json: true }));
+  assert.equal(code, 1);
+  assert.equal(json.status, "needs-work");
+  assert.deepEqual(json.staleContext, []);
+  assert.ok(
+    json.next.includes(
+      "restore .agents/knowledge/core.md, or remove the knowledge entry `path: knowledge/core.md` from .agents/manifest.yaml and run sync: 已复核的知识文档不存在；恢复该文档，或从 manifest 的 knowledge 里去掉这条登记",
+    ),
+    json.next.join("\n"),
+  );
+  assert.equal(json.nextActions.find((action: any) => action.id === "restore-context-targets").priority, "required");
+  // Nothing sends anyone to record a review of this document: there is none to review.
+  assert.doesNotMatch(JSON.stringify([json.next, json.nextActions]), /record-context-review[^"]*core\.md/);
+
+  const text = spawnSync(TSX, [CLI, "deliver", "--repo", repo], { encoding: "utf8" });
+  assert.equal(text.status, 1);
+  assert.match(text.stdout, /deliver: NEEDS-WORK/);
+  assert.match(text.stdout, /^NEXT\n  - restore \.agents\/knowledge\/core\.md, or remove the knowledge entry `path: knowledge\/core\.md` from \.agents\/manifest\.yaml and run sync: /m);
+  assert.doesNotMatch(text.stdout, /record-context-review[^\n]*core\.md/);
+});
+
+test("a document that was already gone on the task base is maintenance, worded as a missing document and not as a review to refresh", () => {
+  const repo = staleBaseFixture();
+  execFileSync("git", ["rm", "-q", ".agents/knowledge/core.md"], { cwd: repo });
+  commit(repo, "mainline deleted a reviewed document");
+  const { baseSha } = startTaskRecord({ repo });
+  // src/core.ts is a bound source of the deleted document. Editing it does not make the deletion this task's:
+  // whether the document exists does not depend on what its sources say.
+  write(repo, "src/core.ts", "export const value = 2;\n");
+  write(repo, "test/core.test.ts", "// covers 2\n");
+
+  const { code, json } = captureJson(() => deliverCmd(repo, { json: true }));
+  assert.deepEqual([code, json.status], [0, "accepted"], JSON.stringify(json.errors));
+  const action = json.nextActions.find((item: any) => item.id === `refresh-inherited-context:${CORE_KEY}`);
+  assert.equal(action.title, "Restore the missing context document, or remove its registration: knowledge/core.md");
+  assert.deepEqual(action.commands, ["git log -n 5 --oneline -- .agents/knowledge/core.md"]);
+  assert.ok(action.reason.includes(`It was already missing on task base ${baseSha}, so it does not block this delivery.`), action.reason);
+  assert.doesNotMatch(action.reason, /Refresh it|already stale/);
+});
+
 test("deliver shows where its task record came from and warns when it may belong to an earlier task", () => {
   const repo = fixture();
   const record = startTaskRecord({ repo, note: "probe from another session" });

@@ -2,6 +2,13 @@ import { writeSync } from "node:fs";
 import pkg from "../package.json";
 import { locateHarnessTargets } from "./delivery";
 import { loadManifest, validateManifest } from "./manifest";
+import {
+  EVIDENCE_STATE_UNAVAILABLE,
+  MANIFEST_INVALID,
+  UNEXPECTED_VERIFY_FAILURE,
+  VALIDATION_SESSION_INVALID,
+  VALIDATION_SESSION_NOT_FOUND,
+} from "./report-text";
 import { UsageError } from "./util";
 
 /**
@@ -84,12 +91,20 @@ function runChecksCouldNotJudge(report: unknown): boolean {
   const { gaps, errors } = report as Document;
   return (
     objects(gaps).some((gap) => gap.kind === "diff-unavailable") ||
-    strings(errors).some((message) => /^(evidence state unavailable|validation session (invalid|not found))/.test(message))
+    strings(errors).some((message) => [EVIDENCE_STATE_UNAVAILABLE, VALIDATION_SESSION_INVALID, VALIDATION_SESSION_NOT_FOUND].some((text) => message.startsWith(`${text}:`)))
   );
 }
 
+function manifestIsInvalid(repo: string): boolean {
+  try {
+    return validateManifest(loadManifest(repo)).some((issue) => issue.level === "error");
+  } catch {
+    return true;
+  }
+}
+
 /** The command ran in an adopted target and exited non-zero with its own report: was something judged? */
-function judged(command: string, document: Document): Outcome {
+function judged(command: string, document: Document, repo: string): Outcome {
   switch (command) {
     case "ci":
       return document.status === "error" ? "error" : "failed";
@@ -100,26 +115,18 @@ function judged(command: string, document: Document): Outcome {
     case "plan-checks": {
       // An invalid manifest is the repository's state; anything else here is a diff that could not be computed.
       const errors = strings(document.errors);
-      return errors.length && errors.every((message) => message.startsWith("manifest-invalid:")) ? "failed" : "error";
+      return errors.length && errors.every((message) => message.startsWith(`${MANIFEST_INVALID}:`)) ? "failed" : "error";
     }
     case "verify": {
       const first = objects(document.messages)[0];
-      return typeof first?.text === "string" && first.text.startsWith("unexpected verification failure") ? "error" : "failed";
+      if (typeof first?.text !== "string" || !first.text.startsWith(`${UNEXPECTED_VERIFY_FAILURE}:`)) return "failed";
+      // verify can trip over a manifest before it gets to validate it. That is still the
+      // repository's state, and plan-checks and run-checks report the same manifest as `failed`.
+      return manifestIsInvalid(repo) ? "failed" : "error";
     }
     default:
       // upgrade (blocked / available / incomplete), task (no record), evidence (none or not valid), ...
       return "failed";
-  }
-}
-
-/** Commands that read the manifest and throw when it cannot be used, instead of reporting it. */
-const THROWS_ON_INVALID_MANIFEST = new Set(["record-context-review", "prepare-adoption", "record-adoption-audit"]);
-
-function manifestIsInvalid(repo: string): boolean {
-  try {
-    return validateManifest(loadManifest(repo)).some((issue) => issue.level === "error");
-  } catch {
-    return true;
   }
 }
 
@@ -134,10 +141,10 @@ function outcomeOf(finished: Finished): Outcome {
   }
   if (targets && !targets.adopted) return targets.enclosing ? "usage-error" : "not-adopted";
   if (finished.thrown !== undefined || !finished.document) {
-    // An invalid manifest is the repository's state for every command: verify and plan-checks report it, these throw.
-    return finished.thrown !== undefined && THROWS_ON_INVALID_MANIFEST.has(finished.command) && manifestIsInvalid(finished.repo) ? "failed" : "error";
+    // An invalid manifest is the repository's state in every command: some report it, the rest throw on it.
+    return finished.thrown !== undefined && manifestIsInvalid(finished.repo) ? "failed" : "error";
   }
-  return judged(finished.command, finished.document);
+  return judged(finished.command, finished.document, finished.repo);
 }
 
 function firstProblem(document: Document | null, errors: string[]): string {

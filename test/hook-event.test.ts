@@ -164,6 +164,26 @@ test("execute-mode Stop applies deliver's context-freshness rules: inherited and
   assert.match(JSON.parse(blocked.stdout).reason, /knowledge:agents:knowledge\/policy\.md/);
 });
 
+test("execute-mode Stop blocks when a reviewed knowledge document was deleted, with or without an authority", () => {
+  for (const declaration of ["    authority: policy\n    binds: [package.json]\n", "    binds: [package.json]\n"]) {
+    const repo = fixture(`${MANIFEST}knowledge:\n  - path: knowledge/policy.md\n${declaration}`);
+    write(repo, "package.json", '{ "name": "fixture", "version": "1.0.0" }\n');
+    write(repo, ".agents/knowledge/policy.md", "# Policy\n");
+    const review = spawnSync(TSX, [CLI, "record-context-review", "--repo", repo, "--path", "knowledge/policy.md", "--reason", "fixture"], { encoding: "utf8" });
+    assert.equal(review.status, 0, review.stderr + review.stdout);
+    commit(repo, "reviewed policy");
+
+    const executeEnv = { HARNESS_KIT_STOP_MODE: "execute" };
+    const payload = { session_id: "deleted-document" };
+    assert.equal(hook(repo, "codex", "session-start", payload, executeEnv).status, 0);
+    // The session deletes the document its review covers: not a stale review, there is nothing left to review.
+    rmSync(join(repo, ".agents/knowledge/policy.md"));
+    const blocked = hook(repo, "codex", "stop", payload, executeEnv);
+    assert.equal(JSON.parse(blocked.stdout).decision, "block", declaration + blocked.stdout + blocked.stderr);
+    assert.match(JSON.parse(blocked.stdout).reason, /knowledge:agents:knowledge\/policy\.md: 已复核的知识文档不存在/, declaration);
+  }
+});
+
 function evidenceJson(repo: string): any {
   const result = spawnSync(TSX, [CLI, "evidence", "--repo", repo, "--json"], { cwd: repo, encoding: "utf8" });
   return JSON.parse(result.stdout);

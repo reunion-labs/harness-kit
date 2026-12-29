@@ -1,7 +1,7 @@
 import "./git-sandbox";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { doctorCmd } from "../src/commands/doctor";
@@ -402,6 +402,28 @@ test("doctor warns about a stale review with the review command, and pairs a mis
   assert.match(missing.output, /\[REQUIRED \| AGENT\] Re-review 1 stale context item\(s\), then record the review/);
   assert.match(missing.output, /run: .*record-context-review --repo \. --path knowledge\/rules\.md --reason/);
   assert.doesNotMatch(missing.output, /nothing required now/);
+});
+
+test("doctor reports a reviewed document that was deleted as an error whose required step is to restore it, not to review it", () => {
+  const repo = mkdtempSync(join(tmpdir(), "hk-doctor-gone-"));
+  write(repo, "src/api.ts", "export const route = '/v1';\n");
+  write(repo, ".agents/knowledge/api.md", "The route is /v1.\n");
+  write(
+    repo,
+    ".agents/manifest.yaml",
+    "spec: ai-harness/v0\nidentity: { name: gone, summary: doctor missing document }\nknowledge:\n  - path: knowledge/api.md\n    binds: [src/api.ts]\n",
+  );
+  syncCmd(repo, { createEntry: true });
+  recordContextReview(repo, loadManifest(repo), { path: "knowledge/api.md", reason: "checked" });
+  assert.equal(capture(() => doctorCmd(repo)).code, 0);
+
+  rmSync(join(repo, ".agents/knowledge/api.md"));
+  const gone = capture(() => doctorCmd(repo, { details: true }));
+  assert.equal(gone.code, 1, gone.output);
+  assert.match(gone.output, /ERR  knowledge:agents:knowledge\/api\.md: 已复核的知识文档不存在/);
+  assert.match(gone.output, /\[REQUIRED \| AGENT\] Restore 1 missing context document\(s\), or remove their registration/);
+  assert.match(gone.output, /run: git log -n 5 --oneline -- \.agents\/knowledge\/api\.md/);
+  assert.doesNotMatch(gone.output, /record-context-review|advisory: the recorded review is out of date|nothing required now/);
 });
 
 test("doctor points at hand-written Harness commands that upgrade cannot rewrite", () => {

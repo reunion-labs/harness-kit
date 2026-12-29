@@ -24,6 +24,7 @@ import { taskStartCmd, taskStatusCmd } from "./commands/task";
 import { ALL_AGENTS, type AgentTool } from "./commands/stop-hooks";
 import { agentSupportSummary } from "./agent-support";
 import { jsonRequested, runJsonCommand, writeUsageErrorReport } from "./command-result";
+import { UsageError } from "./util";
 
 function guard(fn: () => void | number): void {
   try {
@@ -302,7 +303,7 @@ export function buildProgram(): Command {
     .option("-C, --repo <dir>", "target repo dir (default: current directory)")
     .option("--git", "native Git hooks (pre-commit, pre-push); what install-hooks installs when neither --git nor --stop is given")
     .option("--stop", `agent SessionStart + Stop hooks, the session gate. ${agentSupportSummary()}`)
-    .option("--agents <list>", "comma list of agent tools for --stop: claude,cursor,codex (default: all)")
+    .option("--agents <list>", "comma list of agent tools for --stop: claude,cursor,codex (default: all); with --remove it needs --stop")
     .option(
       "--remove",
       "remove what harness-kit installed instead of installing: session hooks with --stop, native Git hooks with --git, both with neither. " +
@@ -321,6 +322,12 @@ export function buildProgram(): Command {
         const agents = o.agents ? agentList(String(o.agents)) : undefined;
         if (o.remove) {
           if (o.force) throw new Error("--force refreshes installed hooks and has no meaning with --remove");
+          // --agents narrows --stop. Without --stop, --remove means both kinds, and the Git hooks would go too.
+          if (agents && !o.stop)
+            throw new UsageError(
+              "--agents selects the clients of --stop: add --stop to remove only their session hooks " +
+                "(--remove without --stop also removes native Git hooks). Nothing was removed",
+            );
           return removeHooksCmd(repoOf(o), {
             git: o.git,
             stop: o.stop,

@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -1056,6 +1056,28 @@ test("prepare-adoption names the landing steps that would make the receipt stale
   const stale = JSON.parse(chunks.join("")).preconditions;
   assert.equal(stale.length, 2, stale.join("\n"));
   assert.match(stale[1], /^knowledge:agents:knowledge\/api\.md: .*\(advisory\); if you are going to re-review it, record the review before preparing \(.*a later review makes the receipt stale\)$/);
+
+  // The reviewed document itself is gone: there is nothing to review, so the
+  // step named is the one that can be done (restore it, or drop the registration).
+  rmSync(join(repo, ".agents/knowledge/api.md"));
+  chunks.length = 0;
+  (process.stdout as unknown as { write: (chunk: string) => boolean }).write = (chunk: string) => {
+    chunks.push(chunk);
+    return true;
+  };
+  try {
+    assert.equal(prepareAdoptionCmd(repo, { output: join(external, "candidate-gone"), json: true }), 0);
+  } finally {
+    (process.stdout as unknown as { write: typeof process.stdout.write }).write = original;
+  }
+  const gone = JSON.parse(chunks.join("")).preconditions;
+  assert.equal(gone.length, 2, gone.join("\n"));
+  assert.equal(
+    gone[1],
+    "knowledge:agents:knowledge/api.md: 已复核的知识文档不存在；恢复该文档，或从 manifest 的 knowledge 里去掉这条登记; " +
+      "do that before preparing (verify fails until then, and the manifest and review state are landing evidence)",
+  );
+  assert.doesNotMatch(gone.join("\n"), /record the review/);
 });
 
 test("an audit verdict or reason that cannot be used, and a missing output directory, are usage errors with their old messages", () => {

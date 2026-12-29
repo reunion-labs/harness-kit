@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
-import { lstatSync, readFileSync, rmdirSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { lstatSync, readFileSync, realpathSync, rmdirSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
   existingCodexHookSourceHome,
   hasCodexLinkedRegistration,
@@ -11,7 +11,7 @@ import {
 } from "../codex-linked-hooks";
 import { gitRoot } from "../git";
 import { repoHarnessInvocation } from "../harness-cli";
-import { hasHookEntries, planCodexConfigRemoval, planCursorRemoval, planGroupStyleRemoval, type HookConfigRemoval } from "../hook-removal";
+import { hasHookEntries, hookConfigRefusal, isRefusal, planCodexConfigRemoval, planCursorRemoval, planGroupStyleRemoval, type HookConfigRemoval } from "../hook-removal";
 import { inspectManagedFiles, removeManagedFile, writeManagedFiles } from "../managed-files";
 import { err, info, ok } from "../util";
 import { MANAGED_GIT_HOOK_MARK, MANAGED_GIT_HOOKS } from "./install-hooks";
@@ -55,6 +55,16 @@ const CODEX_LINKED_RESIDUE = JSON.stringify({ hooks: { SessionStart: [], Stop: [
 
 function read(root: string, rel: string): string | null {
   return inspectManagedFiles(root, [[rel, ""]])[0]!.currentContent;
+}
+
+/**
+ * Whether a config's text refers to the runner. Asked of files that are not
+ * edited (not readable as a hook config, two members of one name, a symlink)
+ * and before the runner is deleted, so it reads the raw text; `\/` is the same
+ * path to every JSON reader, and some serializers write slashes that way.
+ */
+function mentionsRunner(text: string): boolean {
+  return text.replace(/\\(?:\/|u002[fF])/g, "/").includes(AGENT_HOOK_RUNNER_REL);
 }
 
 function removeEmptyDirectory(path: string): void {
@@ -101,7 +111,7 @@ function removeClientEntries(root: string, agent: AgentTool, rel: string, report
       // Unreadable: nothing to go by.
     }
     const reason = (error as Error).message;
-    if (behind.includes(AGENT_HOOK_RUNNER_REL)) {
+    if (mentionsRunner(behind)) {
       report.add("failed", rel, `${reason}; it mentions the harness-kit runner, so take that entry out by hand`);
       return false;
     }
@@ -118,13 +128,14 @@ function removeClientEntries(root: string, agent: AgentTool, rel: string, report
         const entries = (group.hooks as unknown[]).flatMap((hook, index) => (isManagedHook(hook, agent, event) ? [index] : []));
         return entries.length ? entries : null;
       });
-  if (!plan) {
-    // An entry of ours may be in there, but nothing in a file that cannot be read as the client reads it is safe to edit.
-    if (before.includes(AGENT_HOOK_RUNNER_REL)) {
-      report.add("failed", rel, "not a JSON object with a `hooks` object, yet it mentions the harness-kit runner; fix the file or take the entry out by hand");
+  if (isRefusal(plan)) {
+    // An entry of ours may be in there, but a file that cannot be read the way the client reads it,
+    // or whose meaning depends on which of two same-named members a reader takes, is not safe to edit.
+    if (mentionsRunner(before)) {
+      report.add("failed", rel, `${plan.refused}, yet it mentions the harness-kit runner; the file was not changed: fix it or take the entry out by hand`);
       return false;
     }
-    report.add("kept", rel, "not a JSON object with a `hooks` object; left untouched");
+    report.add("kept", rel, `${plan.refused}; left untouched`);
     return true;
   }
   if (!plan.managed) {
@@ -160,6 +171,11 @@ function removeCodexFeature(root: string, report: Report): void {
     return;
   }
   const hooks = read(root, ".codex/hooks.json");
+  const unreliable = hooks === null ? null : hookConfigRefusal(hooks);
+  if (unreliable) {
+    report.add("kept", rel, `\`[features] hooks = true\`: .codex/hooks.json was left untouched (${unreliable}), so whether Codex still needs it cannot be told`);
+    return;
+  }
   if (hooks !== null && hasHookEntries(hooks)) {
     report.add("kept", rel, "`[features] hooks = true`: other Codex hooks in .codex/hooks.json still need it");
     return;
@@ -222,11 +238,14 @@ function removeCodexLinked(root: string, opts: RemoveHooksOpts, report: Report, 
     return;
   }
   try {
-    for (const item of removeCodexUserDispatcher(codexHome)) report.add(item.state, item.what, item.note);
-    info(
-      "       note     registrations are kept in each worktree's Git directory, so worktrees of OTHER repositories cannot be seen from here; " +
-        "any that were registered with this dispatcher no longer run harness-kit hooks under Codex until install-hooks is run there again",
-    );
+    const items = removeCodexUserDispatcher(codexHome);
+    for (const item of items) report.add(item.state, item.what, item.note);
+    // Said only when something was taken out: a refused hooks.json leaves every registered worktree working.
+    if (items.some((item) => item.state === "removed"))
+      info(
+        "       note     registrations are kept in each worktree's Git directory, so worktrees of OTHER repositories cannot be seen from here; " +
+          "any that were registered with this dispatcher no longer run harness-kit hooks under Codex until install-hooks is run there again",
+      );
   } catch (error) {
     report.add("failed", what, (error as Error).message);
   }
@@ -245,7 +264,7 @@ function removeRunner(root: string, report: Report): void {
   }
   const referencedBy = [".claude/settings.json", ".claude/settings.local.json", ".cursor/hooks.json", ".codex/hooks.json"].filter((rel) => {
     try {
-      return readFileSync(join(root, rel), "utf8").includes(AGENT_HOOK_RUNNER_REL);
+      return mentionsRunner(readFileSync(join(root, rel), "utf8"));
     } catch {
       return false;
     }
@@ -298,7 +317,18 @@ function removeGitHooks(repo: string, opts: RemoveHooksOpts, report: Report): vo
     worktrees: listed.split(/\r?\n/).filter((line) => line.startsWith("worktree ")).map((line) => line.slice("worktree ".length)),
   };
   // install-hooks only ever writes to the repository's own hooks directory, never to a core.hooksPath.
-  const hooksDir = join(resolve(repo, common.trim()), "hooks");
+  const commonDir = resolve(repo, common.trim());
+  const hooksDir = join(commonDir, "hooks");
+  // A hooks directory that is a link to somewhere outside this repository's Git directory may be
+  // the hooks directory of other repositories as well; git's worktree list cannot show that.
+  let outside: string | null = null;
+  try {
+    const real = realpathSync(hooksDir);
+    const within = relative(realpathSync(commonDir), real);
+    if (within === ".." || within.startsWith(`..${sep}`) || isAbsolute(within)) outside = real;
+  } catch {
+    // No hooks directory: nothing is found below either.
+  }
   // One read per hook: what is judged to be harness-kit's is the content that is then deleted.
   const managed: Array<{ name: string; content: string }> = [];
   for (const name of MANAGED_GIT_HOOKS) {
@@ -316,19 +346,22 @@ function removeGitHooks(repo: string, opts: RemoveHooksOpts, report: Report): vo
     else report.add("kept", path, "not written by harness-kit");
   }
   if (!managed.length) return;
-  if (scope.worktrees.length > 1 && !opts.allowSharedGitHooks) {
+  const shared =
+    scope.worktrees.length > 1
+      ? `${scope.worktrees.length} worktrees share this hooks directory (${scope.worktrees.join(", ")})`
+      : outside
+        ? `this hooks directory is a link to ${outside}, outside the repository's Git directory, so other repositories may share it`
+        : null;
+  if (shared && !opts.allowSharedGitHooks) {
     for (const { name } of managed)
-      report.add(
-        "failed",
-        join(hooksDir, name),
-        `${scope.worktrees.length} worktrees share this hooks directory (${scope.worktrees.join(", ")}); removing it changes all of them. Pass --allow-shared-git-hooks to do that`,
-      );
+      report.add("failed", join(hooksDir, name), `${shared}; removing it changes all of them. Pass --allow-shared-git-hooks to do that`);
     return;
   }
   for (const { name, content } of managed) {
     try {
       removeManagedFile(hooksDir, name, content);
-      report.add("removed", join(hooksDir, name), `harness-kit's ${name} hook${scope.worktrees.length > 1 ? ` (for all ${scope.worktrees.length} worktrees)` : ""}`);
+      const scopeNote = scope.worktrees.length > 1 ? ` (for all ${scope.worktrees.length} worktrees)` : outside ? ` (in the shared directory ${outside})` : "";
+      report.add("removed", join(hooksDir, name), `harness-kit's ${name} hook${scopeNote}`);
     } catch (error) {
       report.add("failed", join(hooksDir, name), (error as Error).message);
     }

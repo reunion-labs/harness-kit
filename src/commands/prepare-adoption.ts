@@ -3,6 +3,7 @@ import { join, resolve } from "node:path";
 import { prepareAdoptionCandidate } from "../adoption";
 import { readBaseline } from "../contracts";
 import { loadManifest } from "../manifest";
+import { isTargetMissing, reviewClearsIssue } from "../guidance";
 import { inspectContextFreshness, isStaleReview } from "../state";
 import { info, ok, UsageError, warn } from "../util";
 
@@ -31,7 +32,11 @@ function landingPreconditions(repo: string): string[] {
     for (const issue of inspectContextFreshness(repo, manifest)) {
       // Either way the review is written to landing evidence: one recorded after the audit makes the receipt stale.
       const later = "(.agents/.harness-state.json is landing evidence, so a later review makes the receipt stale)";
-      if (issue.severity === "blocking") notes.push(`${issue.key}: ${issue.reason}; record the review before preparing ${later}`);
+      if (issue.severity === "blocking" && isTargetMissing(issue))
+        notes.push(`${issue.key}: ${issue.reason}; do that before preparing (verify fails until then, and the manifest and review state are landing evidence)`);
+      else if (issue.severity === "blocking" && !reviewClearsIssue(issue))
+        notes.push(`${issue.key}: ${issue.reason}; fix the declaration before preparing (the manifest is landing evidence, so a later fix makes the receipt stale)`);
+      else if (issue.severity === "blocking") notes.push(`${issue.key}: ${issue.reason}; record the review before preparing ${later}`);
       else if (isStaleReview(issue))
         notes.push(`${issue.key}: ${issue.reason} (advisory); if you are going to re-review it, record the review before preparing ${later}`);
     }

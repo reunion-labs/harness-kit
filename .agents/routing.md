@@ -60,7 +60,7 @@ Find the change-type that matches your task and follow that row before editing.
 - Entry points: `src/state.ts`
 - Do NOT assume: repo-root knowledge 路径不按 docs/knowledge/context 文件夹名写死
 - Do NOT assume: record-context-review 只记录 Agent 已完成分析的证据，不替代分析
-- Do NOT assume: 复核过期（content-changed / sources-changed）只提示，不影响 verify / deliver / ci；仍然拦的是 review-missing / source-missing / authority-changed / orphan-review
+- Do NOT assume: 复核过期（content-changed / sources-changed）只提示，不影响 verify / deliver / ci；仍然拦的是 review-missing / source-missing / target-missing / authority-changed / orphan-review
 - Minimum verification: `test`, `typecheck`
 
 ## 改 Agent Hook 的安装 / 卸载 / 客户端支持状态

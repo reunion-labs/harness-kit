@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import pkg from "../package.json";
 import { gitAdminDir, gitRoot } from "./git";
-import { planGroupStyleRemoval } from "./hook-removal";
+import { isRefusal, planGroupStyleRemoval } from "./hook-removal";
 import {
   inspectManagedFiles,
   removeManagedFile,
@@ -539,7 +539,7 @@ export function inspectCodexLinkedHooks(repoInput: string): CodexLinkedInspectio
 
 /** One thing `install-hooks --remove` looked at, for its report. */
 export interface CodexRemovalItem {
-  state: "removed" | "kept" | "absent";
+  state: "removed" | "kept" | "absent" | "failed";
   what: string;
   note: string;
 }
@@ -656,8 +656,18 @@ export function otherCodexRegistrations(repoInput: string, codexHome: string): s
   return registered.sort();
 }
 
+function namesDispatcher(content: string): boolean {
+  return content.includes(DISPATCH_ID) || content.includes(DISPATCHER_REL);
+}
+
+function planUserHooksRemoval(content: string, codexHome: string): ReturnType<typeof planGroupStyleRemoval> {
+  return planGroupStyleRemoval(content, (group, event) => (isExactManagedUserGroup(group, codexHome, event) ? "group" : null));
+}
+
 function managedUserGroupsIn(content: string, codexHome: string): number {
-  return planGroupStyleRemoval(content, (group, event) => (isExactManagedUserGroup(group, codexHome, event) ? "group" : null))?.managed ?? 0;
+  const plan = planUserHooksRemoval(content, codexHome);
+  // A file that cannot be planned but names the dispatcher still counts as holding something of ours.
+  return isRefusal(plan) ? Number(namesDispatcher(content)) : plan.managed;
 }
 
 /** What of harness-kit's is in `codexHome`, without changing anything. */
@@ -681,10 +691,14 @@ export function removeCodexUserDispatcher(codexHome: string): CodexRemovalItem[]
   const items: CodexRemovalItem[] = [];
   const hooksPath = join(codexHome, USER_HOOKS_REL);
   const hooks = inspectManagedFiles(codexHome, [[USER_HOOKS_REL, ""]])[0]!;
-  const plan = hooks.currentContent === null
-    ? null
-    : planGroupStyleRemoval(hooks.currentContent, (group, event) => (isExactManagedUserGroup(group, codexHome, event) ? "group" : null));
-  if (hooks.currentContent === null || !plan?.managed) {
+  const plan = hooks.currentContent === null ? null : planUserHooksRemoval(hooks.currentContent, codexHome);
+  if (hooks.currentContent !== null && plan && isRefusal(plan)) {
+    items.push(
+      namesDispatcher(hooks.currentContent)
+        ? { state: "failed", what: hooksPath, note: `${plan.refused}, yet it names the harness-kit dispatcher; the file was not changed: fix it or take the entries out by hand` }
+        : { state: "kept", what: hooksPath, note: `${plan.refused}; left untouched` },
+    );
+  } else if (hooks.currentContent === null || !plan || isRefusal(plan) || !plan.managed) {
     items.push({ state: "absent", what: hooksPath, note: "no harness-kit dispatcher entries" });
   } else if (plan.after === null) {
     removeManagedFile(codexHome, USER_HOOKS_REL, hooks.currentContent);
@@ -705,8 +719,7 @@ export function removeCodexUserDispatcher(codexHome: string): CodexRemovalItem[]
   // A group that names the dispatcher but is not exactly what install-hooks writes (edited, or from
   // another CODEX_HOME spelling) is not removed above; deleting the program under it would leave
   // Codex calling a file that is gone, in every repository.
-  const left = inspectManagedFiles(codexHome, [[USER_HOOKS_REL, ""]])[0]!.currentContent ?? "";
-  const stillCalled = left.includes(DISPATCH_ID) || left.includes(DISPATCHER_REL);
+  const stillCalled = namesDispatcher(inspectManagedFiles(codexHome, [[USER_HOOKS_REL, ""]])[0]!.currentContent ?? "");
   if (dispatcher.currentContent === null) items.push({ state: "absent", what: dispatcherPath, note: "no dispatcher program" });
   else if (!dispatcher.currentContent.includes(DISPATCHER_MARK)) items.push({ state: "kept", what: dispatcherPath, note: "not written by harness-kit" });
   else if (stillCalled)

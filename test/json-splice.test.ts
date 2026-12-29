@@ -1,8 +1,14 @@
 import "./git-sandbox";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { planCodexConfigRemoval, planCursorRemoval, planGroupStyleRemoval } from "../src/hook-removal";
-import { removeJsonPaths } from "../src/json-splice";
+import { isRefusal, planCodexConfigRemoval, planCursorRemoval, planGroupStyleRemoval, type HookConfigRefusal, type HookConfigRemoval } from "../src/hook-removal";
+import { findDuplicateJsonMember, removeJsonPaths } from "../src/json-splice";
+
+/** A plan that goes ahead; a refusal here is a test failure with its reason. */
+function planned(plan: HookConfigRemoval | HookConfigRefusal): HookConfigRemoval {
+  assert.ok(!isRefusal(plan), isRefusal(plan) ? plan.refused : "");
+  return plan;
+}
 
 // Taking a value out of a JSON text must leave every other byte where it was:
 // harness-kit removes its own entries from files that also hold other people's.
@@ -75,7 +81,7 @@ test("a group-style config loses our entries, then every container that held not
     "}",
     "",
   ].join("\n");
-  const plan = planGroupStyleRemoval(mixed, ourEntries)!;
+  const plan = planned(planGroupStyleRemoval(mixed, ourEntries));
   assert.deepEqual({ managed: plan.managed, otherHooks: plan.otherHooks, otherKeys: plan.otherKeys }, { managed: 3, otherHooks: 2, otherKeys: ["permissions"] });
   assert.equal(
     plan.after,
@@ -97,12 +103,39 @@ test("a group-style config loses our entries, then every container that held not
   const foreign = '{ "hooks": { "Stop": [], "SessionStart": [ { "hooks": [ { "type": "command", "command": "echo hi" } ] } ] } }';
   assert.deepEqual(planGroupStyleRemoval(foreign, ourEntries), { managed: 0, after: foreign, otherHooks: 1, otherKeys: [] });
   const withEmpty = '{"hooks": {"Stop": [], "SessionStart": [{"hooks": [{"marker": "ours"}]}]}, "model": "x"}';
-  assert.equal(planGroupStyleRemoval(withEmpty, ourEntries)!.after, '{"hooks": {"Stop": []}, "model": "x"}');
+  assert.equal(planned(planGroupStyleRemoval(withEmpty, ourEntries)).after, '{"hooks": {"Stop": []}, "model": "x"}');
 
   // Shapes the client would not read are not ours to edit.
-  assert.equal(planGroupStyleRemoval("[]", ourEntries), null);
-  assert.equal(planGroupStyleRemoval('{"hooks": []}', ourEntries), null);
-  assert.equal(planGroupStyleRemoval("{ not json", ourEntries), null);
+  for (const text of ["[]", '{"hooks": []}', "{ not json"]) assert.deepEqual(planGroupStyleRemoval(text, ourEntries), { refused: "not a JSON object with a `hooks` object" });
+});
+
+test("two members with one name anywhere in a config refuse the whole file, before anything is decided from it", () => {
+  assert.equal(findDuplicateJsonMember('{"a": {"b": [1, {"c": 1}]}, "d": 2}'), null);
+  assert.deepEqual(findDuplicateJsonMember('{"a": 1, "b": 2, "a": 3}'), { name: "a", path: [] });
+  assert.deepEqual(findDuplicateJsonMember('{"a": {"b": [1, {"c": 1, "c": 2}]}}'), { name: "c", path: ["a", "b", 1] });
+  // Same name at different levels, or in different objects, is not a duplicate.
+  assert.equal(findDuplicateJsonMember('{"hooks": {"hooks": [{"hooks": 1}, {"hooks": 2}]}}'), null);
+
+  const ours = '{"hooks": [{"marker": "ours"}]}';
+  const theirs = '{"hooks": [{"type": "command", "command": "echo theirs"}]}';
+  // JSON.parse sees only the last member each time: "nothing but ours", for a file that holds somebody's hook.
+  const cases: Array<[text: string, where: string]> = [
+    [`{"hooks": {"Stop": [${theirs}]}, "hooks": {"Stop": [${ours}]}}`, 'two members are named "hooks" at the top level'],
+    [`{"hooks": {"Stop": [${theirs}], "Stop": [${ours}]}}`, 'two members are named "Stop" in hooks'],
+    [`{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo theirs"}], "hooks": [{"marker": "ours"}]}]}}`, 'two members are named "hooks" in hooks.Stop[0]'],
+    [`{"hooks": {"Stop": [{"hooks": [{"marker": "theirs", "marker": "ours"}]}]}}`, 'two members are named "marker" in hooks.Stop[0].hooks[0]'],
+    // Nowhere near the hooks: still a file whose meaning depends on the reader.
+    [`{"permissions": {"allow": ["a"], "allow": ["b"]}, "hooks": {"Stop": [${ours}]}}`, 'two members are named "allow" in permissions'],
+  ];
+  for (const [text, where] of cases) {
+    assert.deepEqual(planGroupStyleRemoval(text, ourEntries), { refused: `${where}, and JSON readers keep only one of them` }, text);
+    // Why the parsed value cannot be trusted here: the member that held somebody's hook is not in it.
+    if (text.includes("theirs")) assert.equal(JSON.stringify(JSON.parse(text)).includes("theirs"), false, text);
+  }
+  assert.deepEqual(
+    planCursorRemoval('{"version": 1, "hooks": {"stop": [{"command": "echo theirs"}], "stop": [{"marker": "ours"}]}}', isOurs),
+    { refused: 'two members are named "stop" in hooks, and JSON readers keep only one of them' },
+  );
 });
 
 test("a Cursor config counts its version line as boilerplate only when nothing else is left", () => {
@@ -110,7 +143,7 @@ test("a Cursor config counts its version line as boilerplate only when nothing e
   assert.deepEqual(planCursorRemoval(only, isOurs), { managed: 2, after: null, otherHooks: 0, otherKeys: [] });
 
   const mixed = '{\n  "version": 1,\n  "hooks": {\n    "sessionStart": [{"marker": "ours"}],\n    "stop": [{"command": "echo theirs"}, {"marker": "ours"}]\n  }\n}\n';
-  assert.equal(planCursorRemoval(mixed, isOurs)!.after, '{\n  "version": 1,\n  "hooks": {\n    "stop": [{"command": "echo theirs"}]\n  }\n}\n');
+  assert.equal(planned(planCursorRemoval(mixed, isOurs)).after, '{\n  "version": 1,\n  "hooks": {\n    "stop": [{"command": "echo theirs"}]\n  }\n}\n');
   // Another version number is somebody's choice, so the file stays.
   const versioned = '{"version": 2, "hooks": {"stop": [{"marker": "ours"}]}}';
   assert.deepEqual(planCursorRemoval(versioned, isOurs), { managed: 1, after: '{"version": 2}', otherHooks: 0, otherKeys: ["version"] });

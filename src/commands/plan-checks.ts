@@ -1,5 +1,6 @@
 import { collectChanges, GitDiffError } from "../git";
 import { loadManifest, validateManifest } from "../manifest";
+import { MANIFEST_INVALID } from "../report-text";
 import { planRepositoryChecks } from "../validation-plan";
 import { err, info, ok, warn } from "../util";
 
@@ -18,9 +19,9 @@ export function planChecksCmd(repo: string, opts: PlanChecksOpts): number {
   try {
     m = loadManifest(repo);
   } catch (error) {
-    errors.push(`manifest-invalid: ${(error as Error).message}`);
+    errors.push(`${MANIFEST_INVALID}: ${(error as Error).message}`);
   }
-  if (m) errors.push(...validateManifest(m).filter((issue) => issue.level === "error").map((issue) => `manifest-invalid: ${issue.msg}`));
+  if (m) errors.push(...validateManifest(m).filter((issue) => issue.level === "error").map((issue) => `${MANIFEST_INVALID}: ${issue.msg}`));
 
   let changes;
   try {

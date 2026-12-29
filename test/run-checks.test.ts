@@ -545,3 +545,27 @@ test("recorded evidence carries the content fingerprint of the change it verifie
   assert.equal(runJson(repo).code, 0);
   assert.notEqual(readLatestValidationSession(repo)?.lastEvidence?.contentFingerprint, first?.contentFingerprint);
 });
+
+// Pipelines read these out of `errors`, and `result.outcome` is decided from
+// them (src/report-text.ts). Spelled out here so a change of wording is seen.
+test("the errors of a session that cannot be used and of a manifest that cannot be used keep their wording", () => {
+  const repo = freshRepo({
+    ".agents/manifest.yaml": MANIFEST,
+    "src/api/users.ts": "export const x = 1;\n",
+    "test/api/users.test.ts": "// covers x\n",
+  });
+  const unknown = "0".repeat(64);
+  assert.deepEqual(runJson(repo, { session: unknown }).json.errors.filter((e: string) => e.startsWith("validation session")), [`validation session not found: ${unknown}`]);
+  assert.deepEqual(
+    runJson(repo, { session: "not-a-token" }).json.errors.filter((e: string) => e.startsWith("validation session")),
+    ["validation session invalid: invalid validation session token", "validation session not found: not-a-token"],
+  );
+
+  writeFileSync(join(repo, ".agents/manifest.yaml"), "null\n");
+  const ran = runJson(repo);
+  assert.equal(ran.code, 1);
+  assert.ok(ran.json.errors.length > 0 && ran.json.errors.every((e: string) => e.startsWith("manifest-invalid: ")), ran.json.errors.join("\n"));
+  const planned = captureJson(() => planChecksCmd(repo, { json: true }));
+  assert.equal(planned.code, 1);
+  assert.ok(planned.json.errors.length > 0 && planned.json.errors.every((e: string) => e.startsWith("manifest-invalid: ")), planned.json.errors.join("\n"));
+});

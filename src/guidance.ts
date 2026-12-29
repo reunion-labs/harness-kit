@@ -316,9 +316,24 @@ export function contextReviewSelector(issue: Pick<ContextFreshnessIssue, "kind" 
   return issue.kind === "knowledge" ? `--path ${shellArg(issue.target)}` : `--module ${shellArg(issue.target)}`;
 }
 
-/** Only a fresh review clears these; source-missing / orphan-review need a manifest fix first. */
+/**
+ * Only a fresh review clears these. source-missing / orphan-review need the
+ * manifest fixed first, and target-missing has no document left to review:
+ * record-context-review refuses all three.
+ */
 export function reviewClearsIssue(issue: Pick<ContextFreshnessIssue, "code">): boolean {
-  return issue.code !== "source-missing" && issue.code !== "orphan-review";
+  return issue.code !== "source-missing" && issue.code !== "orphan-review" && issue.code !== "target-missing";
+}
+
+/** The reviewed document is gone: restore it, or stop registering it. Never "record the review". */
+export function isTargetMissing(issue: Pick<ContextFreshnessIssue, "code">): boolean {
+  return issue.code === "target-missing";
+}
+
+/** Where a missing document went: the read-only command that shows the commits that last touched it. */
+export function missingTargetHistoryCommand(issues: readonly Pick<ContextFreshnessIssue, "changedSources">[]): string | null {
+  const paths = [...new Set(issues.flatMap((issue) => issue.changedSources))].sort();
+  return paths.length ? `git log -n 5 --oneline -- ${paths.map(shellArg).join(" ")}` : null;
 }
 
 /** Said wherever a stale review is reported, so the warning is not read as a failure. */
@@ -363,7 +378,24 @@ export function contextFreshnessActions(issues: readonly ContextFreshnessIssue[]
   const actions: HarnessNextAction[] = [];
   const reviewable = blocking.filter(reviewClearsIssue);
   if (reviewable.length) actions.push(reviewAction(reviewable, cli, "required"));
-  const declaration = blocking.filter((issue) => !reviewClearsIssue(issue));
+  const gone = blocking.filter(isTargetMissing);
+  if (gone.length) {
+    const history = missingTargetHistoryCommand(gone);
+    actions.push({
+      id: "restore-context-targets",
+      priority: "required",
+      owner: "agent",
+      when: "before-finish",
+      title: `Restore ${gone.length} missing context document(s), or remove their registration`,
+      reason:
+        `${gone.map((issue) => `${issue.key} (${issue.changedSources.join(", ") || issue.target})`).join(", ")}: ` +
+        "the document a recorded review covers no longer exists. Restore the file if it was removed by mistake; " +
+        "if it is gone on purpose, delete its entry from `knowledge` in .agents/manifest.yaml and run sync, which also drops the old review record.",
+      commands: history ? [history] : [],
+      completion: "the document exists again, or the manifest no longer registers it, and verify passes.",
+    });
+  }
+  const declaration = blocking.filter((issue) => !reviewClearsIssue(issue) && !isTargetMissing(issue));
   if (declaration.length) {
     actions.push({
       id: "fix-context-declarations",

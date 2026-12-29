@@ -100,9 +100,9 @@ harness-kit deliver --repo .      # 影响面检查 + verify + stamp
 - **没有**：降级为**当前工作区 git diff（相对 HEAD）**，对这些文件跑测
 - **干净工作区**：`no-change`（不假装验过历史 commit）
 - **复杂任务允许长跑**：`deliver` 不用 7 分钟总预算卡死测试
-- **继承的知识过期不算本任务的失败**：主干上有人改了被 `binds` 的文件（比如 bump 依赖改了 `package.json`）却没复核，这类过期在任务 base 上就已存在。只要本任务没碰该知识的输入（绑定源、知识文档本身、manifest 里的声明、`.harness-state.json` 里的复核记录），`deliver` 就把它列为继承项（文本输出的 `context freshness ... already stale on task base`，JSON 的 `inheritedContext`），照常 `accepted`，并在 MAINTENANCE / `nextActions` 里给出精确的 `record-context-review --path|--module ...` 刷新命令，留给维护者处理。独立运行的 `verify` 不做这种归属：拦截类的问题（见下一条）在那里一律失败，复核过期在哪里都只是提示。
+- **继承的知识过期不算本任务的失败**：主干上有人改了被 `binds` 的文件（比如 bump 依赖改了 `package.json`）却没复核，这类过期在任务 base 上就已存在。只要本任务没碰该知识的输入（绑定源、知识文档本身、manifest 里的声明、`.harness-state.json` 里的复核记录），`deliver` 就把它列为继承项（文本输出的 `context freshness ... already stale on task base`，JSON 的 `inheritedContext`），照常 `accepted`，并在 MAINTENANCE / `nextActions` 里给出精确的 `record-context-review --path|--module ...` 刷新命令，留给维护者处理（继承项是文档已被删掉时，给的是恢复文档或去掉登记，归属只看文档路径有没有被本任务动过）。独立运行的 `verify` 不做这种归属：拦截类的问题（见下一条）在那里一律失败，复核过期在哪里都只是提示。
 - **task 记录可能来自更早的任务**：它会跨会话留在 Git admin dir。`deliver` 打印它由哪个会话或 `task-start` 写下（JSON `task`），记录超过 7 天或 base 不是 HEAD 的祖先时给出警告（`taskWarnings`）；开始新任务前先 `task-start`。
-- **复核过期只提示，不拦**：本任务改了某份知识或它绑定的源文件，原来的复核就过期了（`content-changed` / `sources-changed`）。`verify` 把它打成 WARN 并写明不影响结论，`deliver` 照常 `accepted`，`ci` 照常通过；NEXT ACTIONS 里给出一条 recommended 的 `record-context-review --path ... --module ...` 命令，列出全部待复核项，记录后提示消失。仍然会拦的是“复核不成立”的几类：声明了 `authority` 却从没复核过（`review-missing`）、绑定的源文件不存在（`source-missing`）、复核之后改了 `authority`（`authority-changed`），以及已复核的 knowledge 被去掉 `binds` / `authority`（`orphan-review`）；它们的 NEXT ACTIONS 仍是 required。
+- **复核过期只提示，不拦**：本任务改了某份知识或它绑定的源文件，原来的复核就过期了（`content-changed` / `sources-changed`）。`verify` 把它打成 WARN 并写明不影响结论，`deliver` 照常 `accepted`，`ci` 照常通过；NEXT ACTIONS 里给出一条 recommended 的 `record-context-review --path ... --module ...` 命令，列出全部待复核项，记录后提示消失。仍然会拦的是“复核不成立”的几类：声明了 `authority` 却从没复核过（`review-missing`）、绑定的源文件不存在（`source-missing`）、已复核的知识文档本身被删掉了（`target-missing`）、复核之后改了 `authority`（`authority-changed`），以及已复核的 knowledge 被去掉 `binds` / `authority`（`orphan-review`）；它们的 NEXT ACTIONS 仍是 required。文档被删掉时的下一步是恢复文档，或从 manifest 里去掉这条登记，不是记录复核。
 - **未接入的仓库**：目录下没有 `.agents/manifest.yaml` 时，`deliver` 返回 `not-adopted`（退出码 3，JSON `status: "not-adopted"`、`adopted: false`），提示按仓库自身规范验收，不再给出“修完重跑”的误导。如果当前目录在某个 Harness target 之内，会提示到 target 根目录重跑；如果改动落在嵌套 target 里，会列出这些 target 的 deliver 命令。
 
 | deliver status | 退出码 | 含义 |
@@ -320,11 +320,11 @@ ln -sf "$(npm root -g)/@erzhe/harness-kit/skills/erzhe-harness-init" ~/.claude/s
    ```
 
    它只拿掉 harness-kit 自己装的东西，并逐项列出删了什么、留了什么和原因、本来就没有什么。再跑一次会报告没有要卸的，退出码 0。有 harness-kit 的东西没能卸掉时退出码是 1。
-   - **范围**：`--remove --stop` 只卸会话 hook，可以再用 `--agents` 限定客户端；`--remove --git` 只卸原生 Git hook；只写 `--remove` 时两类都卸。
-   - **会话 hook**：在 `.claude/settings.json`、`.cursor/hooks.json`、`.codex/hooks.json` 里只删 harness-kit 的条目，旧版本写的写法也认得。别人的 hook 和其他配置键逐字节保留，连缩进都不动。文件里没有别的内容了，就删掉这个文件。
+   - **范围**：`--remove --stop` 只卸会话 hook，可以再用 `--agents` 限定客户端；`--remove --git` 只卸原生 Git hook；只写 `--remove` 时两类都卸。`--agents` 必须和 `--stop` 一起用：`--remove --agents claude` 不带 `--stop` 会报错并且什么都不删。
+   - **会话 hook**：在 `.claude/settings.json`、`.cursor/hooks.json`、`.codex/hooks.json` 里只删 harness-kit 的条目，旧版本写的写法也认得。别人的 hook 和其他配置键逐字节保留，连缩进都不动。文件里没有别的内容了，就删掉这个文件。配置里任何位置有重名键（例如两个 `hooks`）时整份文件不编辑：里面有 harness-kit 的条目就报错退出 1，请先手工改好再重跑。
    - **`.codex/config.toml`**：只删 harness-kit 加了标记的那行 `hooks = true`。`.codex/hooks.json` 里还有别人的 hook 时保留这一行并说明原因；没有标记的 `hooks` 设置不动。`[features]` 表头会留下，因为分不清它是不是原来就有的；空表不起任何作用，可以手动删。
    - **runner** `.agents/hooks/harness-agent-hook.sh`：带 harness-kit 标记，并且已经没有任何客户端配置引用它时才删。
-   - **原生 Git hook**：只删带 harness-kit 标记的 `pre-commit` / `pre-push`，别人的 hook 不动。hooks 目录被多个 worktree 共用时，卸载影响所有 worktree，要加 `--allow-shared-git-hooks`，和安装时一样。
+   - **原生 Git hook**：只删带 harness-kit 标记的 `pre-commit` / `pre-push`，别人的 hook 不动。hooks 目录被多个 worktree 共用时，卸载影响所有 worktree，要加 `--allow-shared-git-hooks`，和安装时一样。`.git/hooks` 是软链接、真实路径不在本仓库的 Git 目录之内时（指到别处的公共目录，或指到工作区里的 `.githooks`），也按共用处理，同样要加这个开关。
 2. **删掉流水线里的门禁**：调用 `harness-kit … ci` 的那个 job，也就是 manifest 的 `validation.ci_configs` 里登记的文件（例如 `.github/workflows/harness.yml`，或 `.gitlab-ci.yml` 里的那个 job）。
 3. **删掉仓库里的 Harness 文件**：`.agents/`，以及生成的 `AGENTS.md` 和 `CLAUDE.md`。接入时被接管的旧入口文件保存在 `.agents/adoption/legacy/`（例如 `AGENTS.md.pre-harness`），需要的话删之前先取回。
 4. **可选：删掉本机状态**。它们不影响任何行为：

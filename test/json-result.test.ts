@@ -9,6 +9,13 @@ import { fileURLToPath } from "node:url";
 import pkg from "../package.json";
 import { ERROR_REPORT_SCHEMA, OUTCOMES, RESULT_SCHEMA, runJsonCommand, type Outcome } from "../src/command-result";
 import { initCmd } from "../src/commands/init";
+import {
+  EVIDENCE_STATE_UNAVAILABLE,
+  MANIFEST_INVALID,
+  UNEXPECTED_VERIFY_FAILURE,
+  VALIDATION_SESSION_INVALID,
+  VALIDATION_SESSION_NOT_FOUND,
+} from "../src/report-text";
 import { syncCmd } from "../src/commands/sync";
 
 // `--json` is a protocol: stdout is exactly one JSON document on every path,
@@ -471,6 +478,78 @@ test("whatever a command prints for people in --json mode reaches stderr, never 
   // Nothing printed at all still yields one document.
   const silent = capture(() => runJsonCommand("task", repo, () => 1));
   assert.deepEqual(JSON.parse(silent.stdout).errors, ["task ended with exit code 1 and printed no report"]);
+});
+
+test("the texts an outcome is decided from are the ones the commands write: each case run for real", () => {
+  const { repo, base } = adopted();
+  // The wording is part of the reports people and pipelines read: changing a constant changes it for both sides, and shows here.
+  assert.deepEqual(
+    { UNEXPECTED_VERIFY_FAILURE, EVIDENCE_STATE_UNAVAILABLE, VALIDATION_SESSION_INVALID, VALIDATION_SESSION_NOT_FOUND, MANIFEST_INVALID },
+    {
+      UNEXPECTED_VERIFY_FAILURE: "unexpected verification failure",
+      EVIDENCE_STATE_UNAVAILABLE: "evidence state unavailable",
+      VALIDATION_SESSION_INVALID: "validation session invalid",
+      VALIDATION_SESSION_NOT_FOUND: "validation session not found",
+      MANIFEST_INVALID: "manifest-invalid",
+    },
+  );
+
+  // run-checks could not judge: --session is not a token, names no session, or the state cannot be written.
+  const notAToken = own(cli(repo, ["run-checks", "--session", "not-a-token", "--json"]), "run-checks", { exit: 1, outcome: "error" }, "run-checks --session not-a-token");
+  assert.ok(notAToken.errors.some((message: string) => message.startsWith(`${VALIDATION_SESSION_INVALID}: `)), notAToken.errors.join("\n"));
+  const noSuchSession = own(cli(repo, ["run-checks", "--session", "0".repeat(64), "--json"]), "run-checks", { exit: 1, outcome: "error" }, "run-checks --session <unknown>");
+  assert.ok(noSuchSession.errors.some((message: string) => message.startsWith(`${VALIDATION_SESSION_NOT_FOUND}: `)), noSuchSession.errors.join("\n"));
+  const blocked = adopted();
+  writeFileSync(join(git(blocked.repo, ["rev-parse", "--absolute-git-dir"]), "harness-kit"), "a file where the state directory belongs\n");
+  const noState = own(cli(blocked.repo, ["run-checks", "--base", blocked.base, "--json"]), "run-checks", { exit: 1, outcome: "error" }, "run-checks without a writable state");
+  assert.ok(noState.errors.some((message: string) => message.startsWith(`${EVIDENCE_STATE_UNAVAILABLE}: `)), noState.errors.join("\n"));
+
+  // An invalid manifest was judged: failed, and plan-checks names it with the shared prefix.
+  const invalid = adopted();
+  write(invalid.repo, ".agents/manifest.yaml", "spec: ai-harness/v0\nidentity: 3\n");
+  const planned = own(cli(invalid.repo, ["plan-checks", "--json"]), "plan-checks", { exit: 1, outcome: "failed" }, "plan-checks with an invalid manifest");
+  assert.ok(planned.errors.length > 0 && planned.errors.every((message: string) => message.startsWith(`${MANIFEST_INVALID}: `)), planned.errors.join("\n"));
+
+  // verify hit an exception no check accounted for. Produced for real (a manifest it trips over
+  // before validating it), then read back in a repository whose manifest is fine: the tool's failure.
+  const tripped = adopted();
+  write(tripped.repo, ".agents/manifest.yaml", `${MANIFEST}contracts: 5\n`);
+  const unexpected = own(cli(tripped.repo, ["verify", "--json"]), "verify", { exit: 1, outcome: "failed" }, "verify tripping over the manifest");
+  assert.ok(unexpected.messages[0].text.startsWith(`${UNEXPECTED_VERIFY_FAILURE}: `), unexpected.messages[0].text);
+  const { result: _, ...report } = unexpected;
+  const elsewhere = capture(() =>
+    runJsonCommand("verify", repo, () => {
+      process.stdout.write(JSON.stringify(report) + "\n");
+      return 1;
+    }),
+  );
+  assert.equal(JSON.parse(elsewhere.stdout).result.outcome, "error");
+  void base;
+});
+
+test("a manifest that cannot be used is failed in every command, also where a command trips over it before validating", () => {
+  const { repo, base } = adopted();
+  write(repo, ".agents/manifest.yaml", `${MANIFEST}contracts: 5\n`);
+  const exits: Record<string, number | null> = {};
+  for (const [command, args] of Object.entries({
+    verify: [],
+    "plan-checks": [],
+    "run-checks": ["--base", base],
+    deliver: ["--base", base],
+    ci: ["--base", base, "--no-fetch"],
+    "record-context-review": ["--module", "core", "--reason", "r"],
+  })) {
+    const run = cli(repo, [command, ...args, "--json"]);
+    exits[command] = run.status;
+    report(run, command, { exit: run.status ?? -1, outcome: "failed" }, `${command} with contracts: 5`);
+  }
+  // None of these is a new exit code; verify's is the 1 it has always had for this.
+  assert.deepEqual(exits, { verify: 1, "plan-checks": 1, "run-checks": 1, deliver: 1, ci: 1, "record-context-review": 1 });
+  // Without --json verify says what it always said, where it always said it.
+  const text = cli(repo, ["verify"]);
+  assert.equal(text.status, 1);
+  assert.match(text.stdout, /^  ERR  unexpected verification failure: /m);
+  assert.equal(text.stderr, "");
 });
 
 test("a report larger than a pipe buffer still arrives as one whole document", () => {

@@ -2,7 +2,7 @@ import "./git-sandbox";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -56,10 +56,10 @@ function git(repo: string, args: string[]): string {
 }
 
 /** A repository whose one knowledge item was reviewed and committed; `base` is that commit. */
-function reviewed(): { repo: string; base: string } {
+function reviewed(knowledge = API_KNOWLEDGE("derived")): { repo: string; base: string } {
   const repo = mkdtempSync(join(tmpdir(), "hk-stale-review-"));
   git(repo, ["init", "-q"]);
-  write(repo, ".agents/manifest.yaml", manifest(API_KNOWLEDGE("derived")));
+  write(repo, ".agents/manifest.yaml", manifest(knowledge));
   write(repo, ".agents/knowledge/api.md", "The route is /v1.\n");
   write(repo, "src/api.ts", "export const route = '/v1';\n");
   write(repo, "src/core.ts", "export const core = 1;\n");
@@ -327,4 +327,154 @@ test("a review state that cannot be read is still an error, not a warning", () =
   assert.ok(verify.body.messages.some((message: any) => message.level === "error" && message.text.startsWith("context freshness state is unreadable: ")), JSON.stringify(verify.body.messages));
   assert.equal(deliverJson(repo, base).body.status, "needs-work");
   assert.equal(ciJson(repo, base).code, 1);
+});
+
+// A reviewed document that was deleted is not a review that fell behind: there
+// is nothing left to compare it with, and record-context-review refuses a
+// missing target. It blocks, as it did before stale reviews became advisory.
+const DOCUMENT = ".agents/knowledge/api.md";
+const DELETED: Array<[what: string, knowledge: string]> = [
+  ["with an authority", API_KNOWLEDGE("derived")],
+  ["registered with binds only", "  - path: knowledge/api.md\n    binds: [src/api.ts]"],
+];
+
+for (const [what, knowledge] of DELETED) {
+  test(`target-missing: a reviewed document ${what} that was deleted fails verify, deliver and ci, and the next step is not "record the review"`, () => {
+    const { repo, base } = reviewed(knowledge);
+    assert.deepEqual(inspectContextFreshness(repo, loadManifest(repo)), []);
+    rmSync(join(repo, DOCUMENT));
+
+    assert.deepEqual(
+      inspectContextFreshness(repo, loadManifest(repo)).map((issue) => ({ key: issue.key, code: issue.code, severity: issue.severity, changedSources: issue.changedSources })),
+      [{ key: KEY, code: "target-missing", severity: "blocking", changedSources: [DOCUMENT] }],
+    );
+    // What the old advice led to: the review cannot be recorded.
+    assert.throws(() => recordContextReview(repo, loadManifest(repo), { path: "knowledge/api.md", reason: "r" }), /context target missing/);
+
+    const verify = verifyJson(repo);
+    assert.equal(verify.code, 1, JSON.stringify(verify.body.messages));
+    assert.deepEqual(verify.body.context.map((issue: any) => [issue.key, issue.code, issue.severity, issue.inherited]), [[KEY, "target-missing", "blocking", undefined]]);
+    assert.ok(verify.body.messages.some((message: any) => message.level === "error" && message.text.startsWith(`${KEY}: `) && message.text.endsWith(` -> ${DOCUMENT}`)));
+    const action = verify.body.nextActions.find((item: any) => item.id === "restore-context-targets");
+    assert.deepEqual(
+      { priority: action.priority, owner: action.owner, title: action.title, commands: action.commands },
+      { priority: "required", owner: "agent", title: "Restore 1 missing context document(s), or remove their registration", commands: [`git log -n 5 --oneline -- ${DOCUMENT}`] },
+    );
+    assert.match(action.reason, /Restore the file if it was removed by mistake; if it is gone on purpose, delete its entry from `knowledge` in \.agents\/manifest\.yaml and run sync/);
+    assert.doesNotMatch(JSON.stringify(verify.body.nextActions.filter((item: any) => item.priority === "required")), /record-context-review/);
+    const text = verifyText(repo);
+    assert.equal(text.code, 1);
+    assert.match(text.output, new RegExp(`^  ERR  ${KEY.replace(/[.]/g, "\\.")}: 已复核的知识文档不存在`, "m"));
+    assert.match(text.output, /^  WARN \[REQUIRED \| AGENT\] Restore 1 missing context document\(s\), or remove their registration$/m);
+    assert.doesNotMatch(text.output, /record-context-review|advisory: the recorded review is out of date/);
+    assert.match(text.output, /^verify: FAILED \(1 problem\(s\)\)$/m);
+
+    const deliver = deliverJson(repo, base);
+    assert.equal(deliver.code, 1);
+    assert.deepEqual({ status: deliver.body.status, verifyPassed: deliver.body.verifyPassed, staleContext: deliver.body.staleContext }, { status: "needs-work", verifyPassed: false, staleContext: [] });
+    assert.ok(deliver.body.errors.some((message: string) => message.includes(KEY)), deliver.body.errors.join("\n"));
+    assert.equal(deliver.body.nextActions.find((item: any) => item.id === "restore-context-targets")?.priority, "required");
+    assert.ok(deliver.body.next.some((step: string) => step.startsWith(`restore ${DOCUMENT}, or remove the knowledge entry \`path: knowledge/api.md\` from .agents/manifest.yaml and run sync: `)), deliver.body.next.join("\n"));
+    assert.doesNotMatch(JSON.stringify([deliver.body.next, deliver.body.nextActions]), /record-context-review/);
+
+    const ci = ciJson(repo, base);
+    assert.equal(ci.code, 1);
+    assert.deepEqual({ status: ci.body.status, exitCode: ci.body.exitCode, verifyPassed: ci.body.verifyPassed, warnings: ci.body.warnings }, { status: "failed", exitCode: 1, verifyPassed: false, warnings: [] });
+    assert.equal(capture(() => doctorCmd(repo)).code, 1);
+
+    // Either way out works: put the document back ...
+    write(repo, DOCUMENT, "The route is /v1.\n");
+    assert.deepEqual({ code: verifyJson(repo).code, issues: inspectContextFreshness(repo, loadManifest(repo)) }, { code: 0, issues: [] });
+    // ... or stop registering it; sync then drops the review record that has nothing to refer to.
+    rmSync(join(repo, DOCUMENT));
+    write(repo, ".agents/manifest.yaml", manifest("  - path: knowledge/other.md"));
+    write(repo, ".agents/knowledge/other.md", "unrelated\n");
+    silent(() => syncCmd(repo));
+    assert.deepEqual({ code: verifyJson(repo).code, issues: inspectContextFreshness(repo, loadManifest(repo)) }, { code: 0, issues: [] });
+  });
+}
+
+test("target-missing: a document deleted before the task base is inherited maintenance, and the advice is still not to record a review", () => {
+  const { repo } = reviewed();
+  rmSync(join(repo, DOCUMENT));
+  git(repo, ["add", "-A"]);
+  git(repo, ["-c", "user.name=Harness Test", "-c", "user.email=harness@example.test", "commit", "-qm", "mainline deleted the document"]);
+  const base = git(repo, ["rev-parse", "HEAD"]);
+  write(repo, "src/core.ts", "export const core = 2;\n");
+  write(repo, "test/core.test.ts", "// covers core\n");
+
+  // Plain verify attributes nothing: it fails.
+  assert.equal(verifyJson(repo).code, 1);
+  const deliver = deliverJson(repo, base);
+  assert.deepEqual([deliver.code, deliver.body.status], [0, "accepted"], JSON.stringify(deliver.body.errors));
+  assert.deepEqual(deliver.body.inheritedContext.map((issue: any) => [issue.key, issue.code, issue.severity, issue.inherited]), [[KEY, "target-missing", "blocking", true]]);
+  const refresh = deliver.body.nextActions.find((item: any) => item.id === `refresh-inherited-context:${KEY}`);
+  assert.deepEqual(
+    { priority: refresh.priority, when: refresh.when, title: refresh.title, commands: refresh.commands },
+    { priority: "recommended", when: "harness-maintenance", title: "Restore the missing context document, or remove its registration: knowledge/api.md", commands: [`git log -n 5 --oneline -- ${DOCUMENT}`] },
+  );
+  assert.doesNotMatch(JSON.stringify(deliver.body.nextActions), /record-context-review/);
+  assert.deepEqual([ciJson(repo, base).code, ciJson(repo, base).body.status], [0, "passed"]);
+});
+
+test("a document that is still there but changed, even emptied, is a stale review and stays advisory", () => {
+  const { repo, base } = reviewed();
+  write(repo, DOCUMENT, "");
+  assert.deepEqual(inspectContextFreshness(repo, loadManifest(repo)).map((issue) => [issue.code, issue.severity]), [["content-changed", "advisory"]]);
+  assert.equal(verifyJson(repo).code, 0);
+  assert.equal(deliverJson(repo, base).body.status, "accepted");
+  assert.equal(ciJson(repo, base).body.status, "passed");
+});
+
+// What "does not exist" means for targets that are not one file. The rule is
+// the one record-context-review already applies when it refuses a review.
+test("target-missing for targets that are not one file: a directory counts when it is gone or holds no file, a module card never does", () => {
+  // A registered directory: gone is target-missing; still there with other content is a stale review.
+  const repo = mkdtempSync(join(tmpdir(), "hk-target-directory-"));
+  git(repo, ["init", "-q"]);
+  write(repo, ".agents/manifest.yaml", manifest("  - path: knowledge/handbook\n    authority: derived\n    binds: [src/api.ts]"));
+  write(repo, ".agents/knowledge/handbook/a.md", "a\n");
+  write(repo, ".agents/knowledge/handbook/b.md", "b\n");
+  write(repo, "src/api.ts", "export const route = '/v1';\n");
+  write(repo, "src/core.ts", "export const core = 1;\n");
+  silent(() => syncCmd(repo, { createEntry: true }));
+  recordContextReview(repo, loadManifest(repo), { path: "knowledge/handbook", reason: "fixture review" });
+  const codes = () => inspectContextFreshness(repo, loadManifest(repo)).map((issue) => [issue.key, issue.code, issue.severity]);
+  assert.deepEqual(codes(), []);
+
+  const HANDBOOK = "knowledge:agents:knowledge/handbook";
+  rmSync(join(repo, ".agents/knowledge/handbook/a.md"));
+  assert.deepEqual(codes(), [[HANDBOOK, "content-changed", "advisory"]]);
+  // Every file removed, the directory still on disk. Git keeps no empty directory, so a fresh
+  // checkout (CI) has no such path: it is missing here as well, or the local gates would pass
+  // what CI then fails. An empty subdirectory changes nothing about that.
+  rmSync(join(repo, ".agents/knowledge/handbook/b.md"));
+  mkdirSync(join(repo, ".agents/knowledge/handbook/drafts"));
+  assert.deepEqual(codes(), [[HANDBOOK, "target-missing", "blocking"]]);
+  assert.equal(verifyJson(repo).code, 1);
+  assert.throws(() => recordContextReview(repo, loadManifest(repo), { path: "knowledge/handbook", reason: "r" }), /context target missing/);
+  // A link is an entry Git keeps: a directory holding one is there, with other content than was reviewed.
+  symlinkSync("../../../src/api.ts", join(repo, ".agents/knowledge/handbook/api-link"));
+  assert.deepEqual(codes(), [[HANDBOOK, "content-changed", "advisory"]]);
+  rmSync(join(repo, ".agents/knowledge/handbook"), { recursive: true });
+  assert.deepEqual(codes(), [[HANDBOOK, "target-missing", "blocking"]]);
+  assert.equal(verifyJson(repo).code, 1);
+
+  // A module card is the declaration in the manifest, not a file: it cannot be missing.
+  // Its entry file going away is source-missing; the declaration going away retires the review.
+  const card = mkdtempSync(join(tmpdir(), "hk-target-module-"));
+  git(card, ["init", "-q"]);
+  const declare = (modules: string) => write(card, ".agents/manifest.yaml", `spec: ai-harness/v0\nidentity: { name: card, summary: module card fixture }\nmodules:\n${modules}`);
+  declare("  - name: keep\n    role: r\n    entry: [src/keep.ts]\n  - name: gone\n    role: r\n    entry: [src/gone.ts]\n");
+  write(card, "src/keep.ts", "export const keep = 1;\n");
+  write(card, "src/gone.ts", "export const gone = 1;\n");
+  silent(() => syncCmd(card, { createEntry: true }));
+  recordContextReview(card, loadManifest(card), { module: "keep", reason: "checked" });
+  recordContextReview(card, loadManifest(card), { module: "gone", reason: "checked" });
+  rmSync(join(card, "src/gone.ts"));
+  assert.deepEqual(inspectContextFreshness(card, loadManifest(card)).map((issue) => [issue.key, issue.code, issue.severity]), [["module:gone", "source-missing", "blocking"]]);
+  declare("  - name: keep\n    role: r\n    entry: [src/keep.ts]\n");
+  silent(() => syncCmd(card));
+  assert.deepEqual(inspectContextFreshness(card, loadManifest(card)), []);
+  assert.equal(verifyJson(card).code, 0);
 });

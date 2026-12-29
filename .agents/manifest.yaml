@@ -106,7 +106,7 @@ routing:
     dont_assume:
       - repo-root knowledge 路径不按 docs/knowledge/context 文件夹名写死
       - record-context-review 只记录 Agent 已完成分析的证据，不替代分析
-      - 复核过期（content-changed / sources-changed）只提示，不影响 verify / deliver / ci；仍然拦的是 review-missing / source-missing / authority-changed / orphan-review
+      - 复核过期（content-changed / sources-changed）只提示，不影响 verify / deliver / ci；仍然拦的是 review-missing / source-missing / target-missing / authority-changed / orphan-review
     verify: ["test", "typecheck"]
   - when: 改 Agent Hook 的安装 / 卸载 / 客户端支持状态
     read: ["src/commands/install-hooks.ts", "src/commands/remove-hooks.ts", "src/commands/stop-hooks.ts", "src/codex-linked-hooks.ts", "src/agent-support.ts", "test/remove-hooks.test.ts"]
@@ -139,7 +139,7 @@ modules:
   - name: cli
     role: 命令定义（commander）、入口与命令面快照
     entry: ["src/cli.ts", "src/program.ts"]
-    owns: ["src/cli.ts", "src/program.ts", "src/cli-surface.ts", "src/command-result.ts", "scripts/cli-interface-snapshot.mjs"]
+    owns: ["src/cli.ts", "src/program.ts", "src/cli-surface.ts", "src/command-result.ts", "src/report-text.ts", "scripts/cli-interface-snapshot.mjs"]
     tests: ["test/cli.test.ts", "test/cli-surface.test.ts", "test/downstream-contract.test.ts", "test/json-result.test.ts"]
     checks: ["test", "typecheck"]
     test_touch: required
@@ -156,6 +156,8 @@ modules:
       - 统一的是 result.outcome，不是退出码：各命令的退出码一个都不能为了统一去改（未接入：verify 1、ci 2、deliver 3）
       - 新加带 --json 的命令必须走 run()，并补进 test/json-result.test.ts 的字段清单（测试会比对命令列表）；报告只能加字段，不能删、改名、改类型
       - 命令行本身写错（缺选择器、取值不合法）要抛 util 的 UsageError 才会被归为 usage-error；普通 Error 一律是 error
+      - 判定 failed / error 时读回的几段文字在 src/report-text.ts，产生它们的命令和 command-result 共用同一个常量；新加这类判断也照这样做，不要再写字面量
+      - manifest 无效在每个命令里都是 failed，包括命令没走到校验就抛错的情况（例如 verify 遇到 contracts 写成数字 5）；抛错时不分辨是不是它引起的。只有同时算不出 diff、会话不可用或验收状态读写不了时，plan-checks / run-checks / deliver 仍是 error
       - commander 自己报的用法错误在命令行带 --json 时也输出错误文档（onCommanderExit）；--help / --version 即使带 --json 也只打印文本
   - name: manifest
     role: manifest schema + 加载 + 校验
@@ -284,6 +286,8 @@ modules:
       - 客户端配置按 JSON 文本剪除（src/json-splice.ts），不要 JSON.parse 后重新序列化：别人的条目、键和缩进要逐字节保留；文件里没有别的内容才删文件
       - runner 最后删，且只在没有任何客户端配置（含 .claude/settings.local.json）和 Codex 登记引用它时删；.codex/config.toml 只删 [features] 下带标记注释的 hooks = true，别人的 Codex hook 还在时保留，[features] 表头不删（分不清是谁写的）
       - 拿不准是不是自己的就保留：读不成 JSON 的配置、软链接、重名键、被改过的用户级分发器条目、读不出来的其他 worktree 登记，都不动并说明原因；只有确认是自己的东西没卸掉才退出 1
+      - 重名键要在决定删什么之前、对整份文件检查（findDuplicateJsonMember）：JSON.parse 只留最后一个同名成员，照解析结果判断“没有别的内容了”会把另一个成员里别人的 hook 删掉
+      - --remove 带 --agents 而没有 --stop 是用法错误，什么都不删；hooks 目录链接到仓库 Git 目录之外时，卸载按共用处理（要 --allow-shared-git-hooks）
       - --remove 默认不写 CODEX_HOME，只删本 worktree 在 Git admin dir 里的登记；删用户级分发器必须带 --allow-user-dispatcher，同仓库其他 worktree 还有登记时保留。登记没有集中清单，别的仓库的登记看不到，输出里必须明说
       - 原生 Git hook 的卸载和安装用同一个确认：hooks 目录被多个 worktree 共用时没有 --allow-shared-git-hooks 就拒绝
       - 测试和手工试跑绝不碰真实的 ~/.codex、~/.claude、~/.cursor：git-sandbox 换了 HOME 并去掉宿主的 CODEX_HOME / ORCA_*，涉及用户级分发器的用例一律显式设临时 CODEX_HOME
@@ -360,9 +364,11 @@ modules:
     test_touch: required
     must_know:
       - 复核过期（content-changed / sources-changed）只提示：severity 是 advisory，verify 打 WARN 不计失败，deliver / ci 的结论不变，NEXT ACTIONS 还是 record-context-reviews，只是 priority 变成 recommended
-      - 仍然拦的是复核不成立的几类：review-missing、source-missing、authority-changed、orphan-review；复核状态读不出来仍是错误
+      - 仍然拦的是复核不成立的几类：review-missing、source-missing、target-missing、authority-changed、orphan-review；复核状态读不出来仍是错误
+      - target-missing：已有复核、但被复核的知识文档不存在了（contentHash 为 (missing)）。它不是过期复核，不进 isStaleReview；下一步是恢复文档或去掉登记（restore-context-targets），不能让人去记录复核。继承判定只看文档路径有没有被本任务动过，不看 binds 的源文件
     pitfalls:
       - 不要让复核过期重新计入 verify 的 failures，也没有“恢复成拦截”的开关；要改这条先看 journal 2026-12-29 的决定
+      - 给某个 code 降级之前先列出它覆盖的每一种状态：content-changed 曾经把“文档被删”也算进去，降成提示后门禁全部放行，后来才拆出 target-missing
       - 过期提示必须看得见：文本里带 STALE_REVIEW_NOTE 和清除它的命令，--json 的 context 里照旧列出（code 不变）
       - root=repo 表示 path 从仓库根解析，不代表固定目录名，也不搬运业务文档
       - authority=derived/policy/review 都要求显式 Agent 复核；hash 只能证明之后没变，不能证明分析质量
