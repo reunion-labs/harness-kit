@@ -252,4 +252,6 @@ test("onboard and check-loop cover the 0.10.1 fixes", () => {
   // Two results a re-run does not change.
   assert.match(loop, /NEXT 给出 `accept-contract --repo \. --id <id>`，确认是有意变更就执行它，不是就恢复接口/);
   assert.match(loop, /`no-behavior-check` 表示没有任何检查能判定这次改的代码/);
+  // An ACCEPTED that no test stood behind is passed on as such.
+  assert.match(loop, /`accepted` 但带一行 WARN `\[no-behavior-check\]` 时.*向用户说明这次只做了空白检查、没有跑过测试/);
 });

@@ -193,7 +193,7 @@ export function initCmd(repo: string, name: string, force: boolean): number {
   if (!starter.capabilities.some(([verb]) => verb === UNTESTED_FALLBACK))
     warn(
       `no test command was detected: declare the real one as capabilities.${UNTESTED_FALLBACK} in .agents/manifest.yaml. ` +
-        "Until a check can judge it, a code change that maps to no module is not accepted (documents still are).",
+        "Until a check can judge it, a code change that maps to no module is not accepted (documents, plain text and configuration still are, with no test behind them).",
     );
   const cli = repoHarnessInvocation(repo);
   info("Next: fill in .agents/manifest.yaml. Plain sync does not create the first AGENTS.md:");

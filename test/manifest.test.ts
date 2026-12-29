@@ -135,11 +135,14 @@ test("the repository impact map records the 0.10.1 decisions", () => {
   const manifest = loadManifest(REPO);
   const pitfalls = (name: string) => manifest.modules?.find((item) => item.name === name)?.pitfalls ?? [];
   assert.ok(pitfalls("planner").some((pitfall) => /全是空白检查.*追加 capabilities\.test.*no-behavior-check.*逐字节相同/.test(pitfall)));
+  assert.ok(pitfalls("planner").some((pitfall) => /改动里有代码报 blocking 的 no-behavior-check.*NON_CODE_PATH_GLOBS.*advisory.*都没列到的文件按代码算/.test(pitfall)));
   assert.ok(pitfalls("managed-generation").some((pitfall) => /没检测到 test 时 init 必须提示声明/.test(pitfall)));
   assert.ok(pitfalls("core-gates").some((pitfall) => /accept-contract-changes.*不是重跑/.test(pitfall)));
   const spec = readFileSync(join(REPO, "SPEC-v0.md"), "utf8");
   assert.match(spec, /\| `no-behavior-check` \|/);
   assert.match(spec, /planner 追加 `capabilities\.test`（reason `untested`）/);
+  assert.match(spec, /改动里有代码时 blocking；只有纯文本、数据、配置时 advisory/);
+  assert.match(spec, /文档名单和这张名单都没列到的文件按代码算/);
 });
 
 test("the repository impact map routes CI gate work to its own module", () => {

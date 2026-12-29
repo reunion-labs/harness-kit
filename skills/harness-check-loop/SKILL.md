@@ -49,7 +49,7 @@ harness-kit deliver --repo .
 1. （推荐）`harness-kit task-start --repo .`
 2. 按 routing / modules 实现；生产代码同步补测试 / gate acceptance
 3. `harness-kit deliver --repo .`
-4. `needs-work` → 修失败与 blocking gap → 再 deliver。两种情况重跑没用，照 NEXT 做：改了登记的对外接口（契约漂移）时，NEXT 给出 `accept-contract --repo . --id <id>`，确认是有意变更就执行它，不是就恢复接口；`no-behavior-check` 表示没有任何检查能判定这次改的代码，按 suggestion 在 manifest 声明仓库真实的测试命令（`capabilities.test`），不要为此造测试
+4. `needs-work` → 修失败与 blocking gap → 再 deliver。两种情况重跑没用，照 NEXT 做：改了登记的对外接口（契约漂移）时，NEXT 给出 `accept-contract --repo . --id <id>`，确认是有意变更就执行它，不是就恢复接口；`no-behavior-check` 表示没有任何检查能判定这次改的代码，按 suggestion 在 manifest 声明仓库真实的测试命令（`capabilities.test`），不要为此造测试。`accepted` 但带一行 WARN `[no-behavior-check]` 时（只改了纯文本或配置，仓库又没有测试命令），向用户说明这次只做了空白检查、没有跑过测试
 5. `harness-kit evidence --repo .` 看 stamp；`stale` 则回到 3
 
 ## 与 Hook 的关系

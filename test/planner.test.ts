@@ -408,6 +408,7 @@ test("documents and repository metadata stay on the whitespace check, as in 0.10
   const bare = planChecks(starter({}), inert);
   assert.deepEqual(bare.checks, [{ id: "diff_check", reason: "no_match" }]);
   assert.ok(!bare.gaps.some((gap) => gap.severity === "blocking"), JSON.stringify(bare.gaps));
+  assert.ok(!bare.gaps.some((gap) => gap.kind === "no-behavior-check"), "a document never needed a test: nothing to say");
   // Files that look like prose but drive a build are not on the list.
   for (const file of ["requirements.txt", "CMakeLists.txt", "config/app.yaml", "package.json", "Makefile"])
     assert.ok(planChecks(m, [file]).checks.some((check) => check.id === "test"), file);
@@ -431,6 +432,42 @@ test("without a check that can judge it, unowned code is a blocking gap that say
   // A test capability that cannot run automatically, or is itself a whitespace check, is no fallback.
   for (const test of [{ run: "npm test", mutating: true }, { run: "npm test", background: true }, { run: "git diff --check HEAD~1" }])
     assert.ok(planChecks(starter({ test }), ["src/math.ts"]).gaps.some((item) => item.kind === "no-behavior-check"), JSON.stringify(test));
+});
+
+test("without a test capability only code is refused; plain text, data and configuration pass and say no test ran", () => {
+  const bare = starter({});
+  const notCode = [
+    ".prettierrc", "docs/usage.txt", ".vscode/settings.json", // the three a review found refused
+    "config/app.yaml", "package.json", "requirements.txt", "tsconfig.json", "pyproject.toml", "yarn.lock",
+    ".env.example", ".nvmrc", ".dockerignore", ".tool-versions", "assets/logo.png", "data/cities.csv",
+  ];
+  for (const file of notCode) {
+    const p = planChecks(bare, [file]);
+    assert.deepEqual(p.checks, [{ id: "diff_check", reason: "no_match" }], file);
+    assert.ok(!p.gaps.some((gap) => gap.severity === "blocking"), `${file}: ${JSON.stringify(p.gaps)}`);
+    const said = p.gaps.find((gap) => gap.kind === "no-behavior-check");
+    assert.equal(said?.severity, "advisory", file);
+    assert.equal(said?.where, file);
+    assert.match(said!.why, /只做了空白检查（diff_check），没有跑过任何测试/, file);
+    assert.match(said!.suggestion, /capabilities\.test/);
+  }
+  // Code is still refused, and so is a file whose name does not say what it is.
+  const code = ["src/twice.js", "lib/core.py", "cmd/main.go", "Makefile", "Dockerfile", "scripts/release", "CMakeLists.txt", "eslint.config.js", "db/schema.sql", "src/app.zig"];
+  for (const file of code) {
+    const refused = planChecks(bare, [file]).gaps.filter((gap) => gap.kind === "no-behavior-check");
+    assert.deepEqual(refused.map((gap) => [gap.severity, gap.where]), [["blocking", file]], file);
+  }
+  // Together: one blocking gap, and it names the code only.
+  const mixed = planChecks(bare, ["src/twice.js", ".prettierrc", "docs/usage.txt", "README.md"]).gaps.filter((gap) => gap.kind === "no-behavior-check");
+  assert.deepEqual(mixed.map((gap) => [gap.severity, gap.where]), [["blocking", "src/twice.js"]]);
+
+  // With a test capability nothing is relaxed: the same files run the tests, and there is nothing to say.
+  const tested = starter({ test: { run: "npm test" } });
+  for (const file of notCode) {
+    const p = planChecks(tested, [file]);
+    assert.deepEqual(p.checks.map((check) => [check.id, check.reason]), [["diff_check", "no_match"], ["test", "untested"]], file);
+    assert.ok(!p.gaps.some((gap) => gap.kind === "no-behavior-check"), file);
+  }
 });
 
 test("a plan that already has a real check, a module or a profile is exactly the 0.10.0 plan", () => {

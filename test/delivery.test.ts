@@ -633,6 +633,32 @@ test("without any check that can judge code, deliver says what is missing instea
   assert.equal(captureJson(() => deliverCmd(repo, { json: true })).json.status, "accepted");
 });
 
+test("without a test command, configuration and plain text are accepted and the output says no test ran", () => {
+  const repo = starterRepo(null);
+  for (const [file, content] of [[".prettierrc", '{"semi":false}\n'], ["docs/usage.txt", "Usage: tiny\n"], [".vscode/settings.json", '{"editor.tabSize":2}\n']] as const) {
+    write(repo, file, content);
+    const { code, json } = captureJson(() => deliverCmd(repo, { json: true }));
+    assert.equal(code, 0, `${file}: ${JSON.stringify(json.runChecks?.gaps)}`);
+    assert.equal(json.status, "accepted", file);
+    assert.deepEqual(json.runChecks.passed, ["diff_check"]);
+    const said = json.runChecks.gaps.find((gap: any) => gap.kind === "no-behavior-check");
+    assert.deepEqual([said.severity, said.where], ["advisory", file]);
+    // The text an Agent reads says what the ACCEPTED rests on.
+    const text = deliverText(repo);
+    assert.equal(text.status, 0, text.stdout);
+    assert.match(text.stdout, /WARN \[no-behavior-check\] .*只做了空白检查（diff_check），没有跑过任何测试/);
+    assert.match(text.stdout, /deliver: ACCEPTED/);
+    execFileSync("git", ["clean", "-fdq", "--", file], { cwd: repo });
+  }
+  // Code together with such a file is still refused, for the code.
+  write(repo, ".prettierrc", '{"semi":false}\n');
+  write(repo, "lib/math.js", "exports.add = (a, b) => a - b;\n");
+  const refused = captureJson(() => deliverCmd(repo, { json: true }));
+  assert.equal(refused.json.status, "needs-work");
+  const gap = refused.json.runChecks.gaps.find((item: any) => item.kind === "no-behavior-check");
+  assert.deepEqual([gap.severity, gap.where], ["blocking", "lib/math.js"]);
+});
+
 // ── a registered interface changed on purpose ───────────────────────────────
 
 test("deliver on a changed contract names accept-contract, and following its NEXT reaches ACCEPTED", () => {

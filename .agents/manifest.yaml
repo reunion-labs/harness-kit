@@ -173,7 +173,7 @@ modules:
       - 保持纯函数：不碰 git / fs / 进程，只做 glob 匹配，方便单测
       - HARNESS_COVERED_GLOBS（.agents/**、生成入口、install-hooks 写的客户端配置）由 verify 判定，不算 unmapped / required-unmapped，全是这类路径的改动也不报 no-checks-selected；它们只免检、不挑选检查，模块仍可 owns 它们来加检查；manifest 的 validation.ci_configs（具体路径，不是 glob）同样算 Harness 路径
       - 改动的文件被可自动执行的 capability 的 run 命令引用时（脚本或目录前缀）选中该 capability；mutating / background 不选，manifest 里没当作 check 用到的 capability（setup、开发态启动器、发布脚本）也不选
-      - 未命中模块的非文档改动，选出的 checks 全是空白检查（git diff --check）时追加 capabilities.test（reason=untested）；没有可自动运行的 test 就报 blocking 的 no-behavior-check，不猜别的命令。只在这个条件下生效：模块 checks、真实的 no_match / always、profile、纯文档或元数据改动的计划必须与 0.10.0 逐字节相同（计划指纹绑着戳），也不得让 0.10.0 拦下的改动变成通过
+      - 未命中模块的非文档改动，选出的 checks 全是空白检查（git diff --check）时追加 capabilities.test（reason=untested）；没有可自动运行的 test 时不猜别的命令：改动里有代码报 blocking 的 no-behavior-check，只有纯文本、数据、配置（NON_CODE_PATH_GLOBS）时照 0.10.0 通过并带 advisory 的 no-behavior-check（deliver 打一行 WARN：只做了空白检查、没跑测试）；两张名单都没列到的文件按代码算，名单只能加“肯定不是代码”的格式。只在这个条件下生效：模块 checks、真实的 no_match / always、profile、纯文档或元数据改动的计划必须与 0.10.0 逐字节相同（计划指纹绑着戳），也不得让 0.10.0 拦下的改动变成通过
   - name: git-diff
     role: 安全收集 committed / staged / unstaged / untracked 改动并生成指纹
     entry: ["src/git.ts"]

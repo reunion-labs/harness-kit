@@ -208,6 +208,9 @@ function reportHuman(report: DeliverReport, cli: string): void {
       err(`[${gap.kind}] ${gap.where ? `${gap.where} — ` : ""}${gap.why}`);
       info(`       -> ${gap.suggestion}`);
     }
+    // Accepted without any test behind it: the one advisory an ACCEPTED must not hide.
+    for (const gap of report.runChecks.gaps.filter((g) => g.severity === "advisory" && g.kind === "no-behavior-check"))
+      warn(`[${gap.kind}] ${gap.where} — ${gap.why}`);
   }
   if (report.verifyPassed) ok("verify: passed");
   else err("verify: failed");
