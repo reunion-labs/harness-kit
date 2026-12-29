@@ -170,7 +170,8 @@ validation:
         tests: [string]              # 独立的真实用户流/集成验收文件，实际文件不得与相关 owns/tests 重叠
         test_touch: required | advisory | off
   defaults?:
-    no_match?: [string]              # 改动没命中任何 module.owns 时兜底跑的 checks
+    no_match?: [string]              # 改动没命中任何 module.owns 时兜底跑的 checks；若选出的全是空白检查（git diff --check）
+                                      # 而改动不止文档，另追加 capabilities.test（0.10.1 起，见 §10）
     always?:   [string]             # 任何改动都追加的 checks
   #  checksets/gates/defaults 里的 check 同样只能引用已声明且非 background/mutating 的 capability 动词
 
@@ -223,7 +224,7 @@ generate:
 **契约校验（v0.2，协议无关）**：契约的破坏检测有两条互补路径，CLI **不理解任何协议语义**，只当调度器 + 基线框架：
 - `check`：仓库自带的破坏检测工具（HTTP → `oasdiff`；gRPC/protobuf → `buf breaking`；库 → `api-extractor`；CLI → 自写脚本），exit 0 = 兼容。CLI 只 `execSync` 看退出码。
 - `snapshot`：仓库给一条**打印契约当前指纹到 stdout** 的命令（HTTP 打印 openapi / 抓路由；库打印 API 报告；CLI 打印 `--help`）。CLI 把 stdout 存成基线 `.agents/contracts/<id>.snapshot`，`verify` 时重新打印再 diff：一致=过，**漂移=fail**，无基线=提示先 `accept-contract`。`id` 必须先通过跨平台安全文件名校验，拒绝 Windows device stem，并在 ASCII case-fold 后保持唯一，避免 macOS/Windows 大小写不敏感文件系统让两个契约共用同一 baseline。最终 baseline 只能是 `.agents/contracts/` 的直接普通文件，目录与 symlink 均 fail closed。
-- 有意变更契约时，显式跑 `harness accept-contract [--id <id>]` 更新基线——**与 `sync` 分开**，杜绝破坏被悄悄盖章。漂移提示只在声明了 `breaking_needs` 时要求按该级别处理，不假设每个仓库都给接口发版本号；生成的 `AGENTS.md` 契约标题也只写“不得静默破坏”。
+- 有意变更契约时，显式跑 `harness accept-contract [--id <id>]` 更新基线——**与 `sync` 分开**，杜绝破坏被悄悄盖章。漂移提示只在声明了 `breaking_needs` 时要求按该级别处理，不假设每个仓库都给接口发版本号；生成的 `AGENTS.md` 契约标题也只写“不得静默破坏”。重跑检查不会让漂移消失，所以下一步不是“重跑”（0.10.1 起）：`verify --json` 与 `deliver --json` 的 `nextActions` 给出 `accept-contract-changes`（`required | agent`），`commands` 是每个漂移契约一条、可直接执行的 `<本仓 CLI> accept-contract --repo . --id <id>`；deliver 的文本 NEXT 先列这条命令（并说明不是有意变更就恢复接口），再列重跑 deliver。
 
 **GAPS 报告（v0.2）**：`verify` 末尾输出一段"这里查不了"的显式清单，把以下三类**从散落的 WARN 收拢成一等公民**：
 - `manual: true` 的 invariant（软约定，计技术债）；
@@ -254,7 +255,7 @@ GAPS 不计入失败，但会打印数量（`verify: OK (N gap(s))`）。配套*
 
 | 命令 | 作用 |
 | --- | --- |
-| `harness init` | 往当前 repo 注入 `.agents/` 骨架；起步 capabilities 按 `go.mod` / `Cargo.toml` / `package.json`（含 lockfile 与真实 scripts）推断，只在存在 `src/` 的 JS 仓给 `src/**` 不变量示例，并默认声明 `diff_check` + `validation.defaults.no_match` |
+| `harness init` | 往当前 repo 注入 `.agents/` 骨架；起步 capabilities 按 `go.mod` / `Cargo.toml` / `package.json`（含 lockfile 与真实 scripts）推断，只在存在 `src/` 的 JS 仓给 `src/**` 不变量示例，并默认声明 `diff_check` + `validation.defaults.no_match`；没检测到测试命令时提示声明 `capabilities.test`（未映射的代码改动靠它判定，见 §10） |
 | `harness prepare-adoption --out <external-dir>` | 在仓库外生成私有 legacy+candidate 审计 bundle（含 `INDEX.md`），不修改真实入口；列出绑定进 hash 的 unresolved 纯路径提及和应在盲审前完成的步骤（JSON：`unresolvedReferenceCount` / `unresolvedReferences` / `worktreeEvidenceCount` / `preconditions`） |
 | `harness record-adoption-audit --candidate <dir> --verdict pass\|fail --report <file> --reason <text> [--out]` | 生成内容绑定的声明式审计回执；不证明身份或语义质量 |
 | `harness sync [--adopt-existing --candidate <dir> --audit <receipt>] [--create-entry]` | 事务生成工具文件；不创建首个 `AGENTS.md`，除非带精确 pass receipt 的 `--adopt-existing`，或仓内没有任何 agent 指引时的 `--create-entry`；`--adopt-existing` 必须带 candidate+audit，只要写入就要求精确 pass receipt 且应用瞬间重新渲染核对（没有 legacy 入口也一样）；不刷新 context review |
@@ -289,10 +290,13 @@ Harness 自己生成、安装或保存的路径（`.agents/**`，包括 check �
 | `module-without-tests` | 命中模块没声明 `tests`（无回归网） | 由 test-touch policy 决定 |
 | `missing-test-touch` | 改了模块生产代码但没碰模块测试，或触发 gate 却没碰它独立声明的 acceptance tests | 由对应 test-touch policy 决定 |
 | `no-checks-selected` | 有改动但没解析出任何 check | blocking |
+| `no-behavior-check` | 有不属于任何模块的非文档改动，选出的 checks 全是空白检查，又没有可自动运行的 `capabilities.test`（0.10.1 起） | blocking |
 | `manifest-invalid` / `diff-unavailable` | 无法产生可信计划 | blocking |
 | `selected-check-not-run` | 选中的 check 未执行（未知/有副作用/长驻） | blocking |
 | `validation-gate-invalid` | gate 未挂到模块、引用模块没有真实 production owns、required acceptance 没有真实文件，或 acceptance 与 unit/prod 边界重叠 | blocking |
 | `manual-base-required` | 手动验收只看到干净工作区，无法覆盖已 commit 的任务 | blocking |
+
+**未映射改动的最低证据（0.10.1 起）**：`git diff --check` 只看空白字符，说明不了代码对不对。改动里有不属于任何模块 `owns/tests` 的文件，它既不是上面的 Harness 路径，也不是纯文档或仓库元数据（`*.md` / `*.mdx` / `*.markdown` / `*.rst` / `*.adoc`，`LICENSE` / `NOTICE` / `CHANGELOG` / `CODEOWNERS` 一类，`.gitignore` / `.gitattributes` / `.editorconfig` 一类），而选出的 checks 每一个都只是 `git diff --check` 时，planner 追加 `capabilities.test`（reason `untested`）。`test` 没声明，或不能自动运行（`mutating` / `background`，或它自己也只是空白检查）时，不猜别的命令，报 blocking 的 `no-behavior-check`：`where` 是这些文件，`suggestion` 写明该声明 `capabilities.test`、测试命令已是别的 capability 时把它写进 `no_match`、以及确实跑不出测试的文件怎么用模块声明；不按名字推荐任何已声明的 capability（`setup`、`build` 能不能说明代码是对的，只有仓库自己知道）。规则只在“选出的全是空白检查”时生效：命中模块自己的 checks、`no_match` / `always` 里有一个真实检查、或用了 `--profile`，计划与 0.10.0 逐字节相同；只改文档、元数据的改动照旧只跑空白检查。它不改 manifest，已接入的仓库换上新版 CLI 即生效；`doctor` 对“`no_match` 只有空白检查且没有可用 `test`”的仓库给 WARN。
 
 跨模块依赖无法从静态 glob 推断，作为 `notes.propagation-note` 明示，不伪装成已覆盖。每个 gap 带 `suggestion`（下一步怎么补），可被 `modules[].remediation` 覆盖。测试文件本身也会映射模块并触发该模块 checks，但只有生产代码变化才触发 test-touch 判断；多层 Git 状态按 `index < worktree < untracked` 折叠到最终状态，测试删除不算有效 touch。
 
@@ -302,7 +306,7 @@ Harness 自己生成、安装或保存的路径（`.agents/**`，包括 check �
 
 **`run-checks`（跑 + 留证据）**：先校验 manifest 与 gate 健康状态，再执行选中的 capability。每个 check 进程都拿到它所评判的改动：`HARNESS_KIT_BASE` 是 resolved base commit（没有 base commit 时不设置），`HARNESS_KIT_CHANGED_FILES` 是一个临时文件的路径，每行一个 target 相对的改动路径（含已删除的路径，用前先判断是否存在），跑完即删；外层环境里同名变量不会透传。这样“只检查增量文件”的规则能按任务 diff 实现，不必另建存量基线。`verify` 给 invariant 与 contract 的 `check` 注入同样的两个变量（deliver / execute Stop 用任务 base；独立 verify 用 task 记录，否则 HEAD），所以同一条规则在 verify 与 run-checks 里行为一致；contract `snapshot` 不注入，它必须给出整个接口的指纹。未知、`background`、`mutating` 不是“跳过也算过”，而是 `not-verified`。状态只有：`no-change`、`verified`、`verified-with-advisories`、`verified-with-waivers`、`not-verified`。没有 lifecycle session 时，隐式 HEAD 得到的 `no-change` 不足以证明已 commit 的任务，命令会报 `manual-base-required`；手动工作流应在任务开始时记录 SHA，并传 `--base <task-start-sha>`。结果、命中的 validation gate 与验证计划指纹一起按 worktree/target/session 写入 Git admin dir 下的 `harness-kit/validation/`（文件权限 0600，保留 7 天、最多 100 条），`evidence` 可读取；同一 Git worktree 里的多个 harness target 不共享 latest 指针。计划指纹绑定 profile、affected modules、gates、selected checks、gaps 与 notes；缺少它的旧 evidence 可读取但永远不能重新变绿。
 
-只有确属非目标的**覆盖类缺口**可用 `--waive <kind> --where <scope> --reason <why>` 豁免：`missing-test-touch`、`module-without-tests`、`unmapped-required-file`。`unknown-profile`、`no-checks-selected`、manifest/Git 失败、check 未执行等系统与执行问题不可豁免。豁免绑定“当前改动指纹 + kind + scope”，代码一变自动失效；空理由、不匹配或歧义 scope 都失败。改动指纹包含 exact base、排序后的 layer/status/path、当前内容与 Git 可执行位；submodule 还包含当前 commit 与脏状态。
+只有确属非目标的**覆盖类缺口**可用 `--waive <kind> --where <scope> --reason <why>` 豁免：`missing-test-touch`、`module-without-tests`、`unmapped-required-file`。`unknown-profile`、`no-checks-selected`、`no-behavior-check`、manifest/Git 失败、check 未执行等系统与执行问题不可豁免。豁免绑定“当前改动指纹 + kind + scope”，代码一变自动失效；空理由、不匹配或歧义 scope 都失败。改动指纹包含 exact base、排序后的 layer/status/path、当前内容与 Git 可执行位；submodule 还包含当前 commit 与脏状态。
 
 **`ci`（合码前门禁）**：CI 不管改动是谁、在哪做的都会跑，结果挂在 merge / pull request 上，Agent 没法自己声称跑过。`ci` 是这一层的入口；`deliver` 和 SessionStart / Stop Hook 是本地的快速反馈，二者判同一件事，规则一致。
 
@@ -353,6 +357,8 @@ Harness 自己生成、安装或保存的路径（`.agents/**`，包括 check �
   故障期间 runner 看不到已提交但未交付的改动，它们由 CLI 恢复后的下一次 Stop 和 deliver 判定。
 - 客户端配置里的外层 Stop 命令（`INPUT="$(cat)"; printf '%s' "$INPUT" | runner || { printf '%s' "$INPUT" | grep -Eq '"stop_hook_active"…true' && <放行提示>; } || printf <block>`）先把 hook 输入读进变量，再把副本交给 runner。runner 文件缺失、`git rev-parse` 失败，或 runner 读完输入后异常退出（被信号杀掉、被手改）时，兜底读的仍是同一份输入，所以每轮最多拦一次。拦截文案要求手动跑 AGENTS.md 里钉版本的 deliver，跑不了就照实说未验证再停一次；客户端重跑时放行，并像 runner 自己的放行一样提示“未验证”：Claude Code 收到 `systemMessage`，Codex 在 stderr 看到提示。Cursor 由 `loop_limit` 限制循环，外层不加这层判断。0.8.1 的 `runner || grep … || printf` 和 0.8.0 及以前的无条件兜底仍识别为受管，重装或 upgrade 时原位替换。本地 `HARNESS_KIT_CMD=…` override 写在 runner 调用（`bash …`）之前；写在整条命令最前面时到不了 runner，不算已安装的 Harness 命令。runner 在终端里手动运行时（stdin 是 TTY）把输入当成 `{}`，不会卡在 `cat` 上。
 - CLI 能跑时，同一份改动在一个会话里只拦一次：拦截后的 Stop 若改动指纹与上次拦截完全相同（Agent 在这个会话里没法 deliver，也没再改文件），放行并记为 lifecycle `reason: loop-exit`，不要求客户端带重跑标记。第一次这样放行时提示“未验证”：Claude Code 收到 `systemMessage`、Cursor 收到 `{}`、Codex 在 stderr 看到提示；之后同一指纹的 Stop 静默放行，不再提示。`loop-exit` 永远不算门禁证据，Hook 状态显示 DEGRADED，直到下一次真实交付。只要文件有任何变化，就照常再拦。上次拦截的指纹和是否已提示按客户端会话记在 Git admin dir（`stop-guard-<token>.json`，24 小时过期，过期后同一份改动会再拦一次），不依赖 SessionStart；Stop 因干净工作区或戳放行时清掉。改动范围算不出来时（例如任务 base 的提交已被 amend 并清理），记的是「`(scope-error)` 加工作区相对 HEAD 的指纹」，所以之后每一次新的改动仍然各拦一次；只有连 HEAD 都读不出时才退回固定记号。
+
+- 上一个会话留下没验收的改动，新会话只提示一次、不拦（0.10.1 起）。新会话从当前 HEAD 记 base，上一个会话 `loop-exit` 放行（或被拦后直接结束）的那份改动从此不在任何会话的范围里。所以 hook 第一次见到某个会话的 SessionStart 时，在改写 task 记录之前看一眼：task 记录是另一个 Agent 会话写的；那个会话最近一次 Stop 是 `loop-exit` 或拦截，并记了改动指纹；现在相对那条 task base 的改动指纹与它**完全相同**；没有覆盖它的 accepted 戳。四条都满足才提示，内容是改了哪些文件和一条可直接执行的 `deliver --repo <target 绝对路径> --base <那条 task base>`。Claude Code / Codex 收到 `{"systemMessage": …, "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": …}}`，Cursor 收到 `{"additional_context": …}`，同一句话也写到 stderr；退出码是 0，之后的 Stop 照旧只看本会话自己的改动。不新增状态文件：新会话随后改写 task 记录，同一份遗留不会提示第二次。指纹必须完全相同，所以这之后只要有别的提交进来（pull、别人的提交、任何新改动）就不提示，不会把别人的提交算到上一个会话头上；代价是“被拦后又改了几个文件、没走到 Stop 就关掉”的遗留不提示，仍由 MR / PR 上的 `harness-kit ci` 判。同一会话重复的 SessionStart 不提示；hook 没见过的 `compact` / `resume` / `fork` 会话遇到 dirty 工作区时也不提示（那份改动仍由它自己的 Stop 判）。
 
 **会话中途刷新 Hook**：SessionStart 把会话绑定到当时的配置指纹，以后配置变了旧证据就不再背书。upgrade 或 install-hooks 在会话中途换了 runner（以及 Harness 自己的配置条目）时，Stop 在以下条件都满足时把会话重新绑定到当前配置（lifecycle `stop.rebound: true`），同一会话照样能证明 `hookActive`：当前配置指纹存在（runner 正是运行中的这个版本的受管脚本，所以这次 Stop 确实经过新 runner）；客户端项目配置去掉 Harness 自己的 hook 条目后，与 SessionStart 时一致（0.8.1 起 SessionStart 记录 `hookForeignFingerprint`；更早的会话用会话 base 提交里的配置比对）。有第三方 hook 改动、配置读不出来，或者是 linked worktree 的 Codex，都不重新绑定，仍要在新会话里证明。
 

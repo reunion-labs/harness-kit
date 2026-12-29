@@ -103,6 +103,8 @@ harness-kit deliver --repo .      # 影响面检查 + verify + stamp
 - **继承的知识过期不算本任务的失败**：主干上有人改了被 `binds` 的文件（比如 bump 依赖改了 `package.json`）却没复核，这类过期在任务 base 上就已存在。只要本任务没碰该知识的输入（绑定源、知识文档本身、manifest 里的声明、`.harness-state.json` 里的复核记录），`deliver` 就把它列为继承项（文本输出的 `context freshness ... already stale on task base`，JSON 的 `inheritedContext`），照常 `accepted`，并在 MAINTENANCE / `nextActions` 里给出精确的 `record-context-review --path|--module ...` 刷新命令，留给维护者处理。独立运行的 `verify` 仍是严格门禁，适合放在 CI 里，在引入过期的那次提交就拦下。
 - **task 记录可能来自更早的任务**：它会跨会话留在 Git admin dir。`deliver` 打印它由哪个会话或 `task-start` 写下（JSON `task`），记录超过 7 天或 base 不是 HEAD 的祖先时给出警告（`taskWarnings`）；开始新任务前先 `task-start`。
 - **知识过期给出可执行的下一步**：本任务让 context 过期时，`deliver` / `verify` 的 NEXT ACTIONS 是一条 required 的 `record-context-review --path ... --module ...` 命令，列出全部待复核项，不会再显示 `nothing required now`。
+- **不归任何模块的代码改动，也要有测试结果（0.10.1 起）**：`git diff --check` 只看空白字符。改动不属于任何 `modules[].owns/tests`、又不只是文档或仓库元数据（`*.md`、`LICENSE`、`.gitignore` 这类），而选出的检查只有空白检查时，`deliver` 会再跑 `capabilities.test`（输出里 reason 是 `untested`），测试失败就是 `needs-work`。仓库没有可自动运行的 `test` 时不会说 ACCEPTED，而是给出 blocking 的 `no-behavior-check`，写明该在 manifest 里声明什么。刚接入、还没写 `modules[]` 的仓库和 `no_match: [diff_check]` 的老 manifest 都按这条判，manifest 不用改；模块已经声明了 checks 的改动、只改文档的改动，结果和以前一样。
+- **改了登记的对外接口，下一步是一条 accept-contract 命令**：契约快照漂移时重跑不会变绿。`deliver` / `verify` 的 NEXT 直接给出 `accept-contract --repo . --id <id>`（确认是有意变更就执行它，不是就恢复接口），执行后再跑 `deliver`。
 - **未接入的仓库**：目录下没有 `.agents/manifest.yaml` 时，`deliver` 返回 `not-adopted`（退出码 3，JSON `status: "not-adopted"`、`adopted: false`），提示按仓库自身规范验收，不再给出“修完重跑”的误导。如果当前目录在某个 Harness target 之内，会提示到 target 根目录重跑；如果改动落在嵌套 target 里，会列出这些 target 的 deliver 命令。
 
 | deliver status | 退出码 | 含义 |
@@ -120,6 +122,7 @@ Stop 只在有新改动要判的时候出现（0.10.0 起）：
 - **工作区和会话开始时一样就不拦**：工作区和 SessionStart 时一模一样（包括上一个会话留下的未交付改动）时，Stop 直接放行，不输出任何提示，lifecycle 记为 `unchanged`。这次对话一旦改了文件、暂存或提交，整份改动照常判。别的会话同时在改同一个工作区，或会话中途 `git pull`、切分支，工作区就和开始时不一样了：每变一次，下一次 Stop 拦一次，同一个状态不重复拦。
 - **同一份改动只拦一次**：拦截之后，同一个会话里只要改动指纹没变，下一次 Stop 放行并提示“未验证”（lifecycle `loop-exit`），再往后的 Stop 不再提示。文件再有任何变化，照常再拦。这个记号保留 24 小时。
 - **交付之后再暂存或提交不用重跑**：`deliver` accepted 之后 `git add` 或 `git commit`，只要磁盘上的内容和交付时一样、任务 base 没变，Stop 照样认这次交付；暂存进去的内容和磁盘上的文件不一样（部分暂存）不算，照常拦。`deliver`、`evidence`、`ci` 自己仍按精确指纹判，这条只对 Stop 生效。
+- **上一个会话留下没验收的改动，新会话提示一次（0.10.1 起）**：上一个会话被拦过、最后未经验证放行（或被拦后直接关掉），它那份改动原样还在、也没有 accepted 的交付时，下一个新会话开场会收到一条提示：改了哪些文件，以及一条可以直接执行的 `deliver --repo <路径> --base <上次的任务 base>`。只提示、不拦，也只提示这一次；新会话照旧从当前 HEAD 起算，只问问题不会被拦。那之后只要有别的提交进来（`git pull`、别人的提交），就不再提示，不会把别人的改动算到上一个会话头上。
 - **压缩和恢复会话**：客户端压缩对话（SessionStart 的 `source` 是 `compact`）时沿用原来的任务 base，会话里已提交的改动留在范围内，已经 accepted 的交付戳也不会因此失效。恢复对话（`resume`）时，上一次 Stop 是正常放行、工作区又干净，才从当前 HEAD 重新起算，这样会话外别人的提交不会算到这次对话头上；其余情况沿用原来的 base。没带 `source` 的重复 SessionStart 按压缩处理。
 - **不再每轮启动 npx**：runner 先用本机缓存的同版本 CLI（`${XDG_CACHE_HOME:-~/.cache}/harness-kit/<版本>/harness-kit.cjs`，可用 `HARNESS_KIT_CACHE_DIR` 换位置，只认绝对路径），直接 `node` 启动；没有缓存才走 `npx`。`install-hooks`、`upgrade` 和任何一次经 npx 跑起来的 hook 都会写这份缓存，所以每个版本在每台机器上最多走一次 npx。缓存跑不起来时退回 npx，那次运行按内容比对后重写。能跑起来但内容不对的缓存（比如把本地构建手工放进去）没有人会发现：发布前在本机试装过的机器，发布后先删掉这个目录。
 
@@ -168,7 +171,7 @@ GitHub Actions 和 GitLab CI 的最小配置见 [`examples/ci/`](examples/ci/)�
 | 命令 | 作用 |
 | --- | --- |
 | `harness-kit onboard` | 打印 onboard skill 给 Agent（配合 npx 零安装；打印的流程钉住打印它的版本） |
-| `harness-kit init` | 铺 `.agents/` 骨架 + 起步 manifest：按 `go.mod` / `Cargo.toml` / `package.json`（lockfile + 真实 scripts）推断命令，默认带 `diff_check` 与 `validation.defaults.no_match`，不套 JS 模板 |
+| `harness-kit init` | 铺 `.agents/` 骨架 + 起步 manifest：按 `go.mod` / `Cargo.toml` / `package.json`（lockfile + 真实 scripts）推断命令，默认带 `diff_check` 与 `validation.defaults.no_match`，不套 JS 模板；没检测到测试命令时提示声明 `capabilities.test` |
 | `harness-kit sync` | manifest → 事务生成 AGENTS.md / CLAUDE.md / reference / routing / modules；不刷新知识复核。**不创建首个 `AGENTS.md`**：已有仓库走下面的盲审接管；仓内没有任何 agent 指引的新仓库用 `sync --create-entry` 显式确认 |
 | `harness-kit upgrade [--check] [--json]` | 把仓库原地升级到当前运行 CLI 版本；确定性迁移 + 生成物刷新 + doctor/verify，不访问 registry/CI/代码托管；已安装的项目级 Hook 在同一事务里原位刷新，不新装不卸载 |
 | `harness-kit task-start` | 记录本 worktree 任务 base（可选；SessionStart 也会写） |

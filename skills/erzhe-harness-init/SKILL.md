@@ -41,7 +41,7 @@ harness-kit 只经 npx 分发，不全局安装，PATH 上通常没有 `harness-
 harness-kit init --repo .
 ```
 
-生成 `.agents/{manifest.yaml, knowledge/, playbooks/, adoption.md}` 骨架（起步 capabilities 按 `go.mod` / `Cargo.toml` / `package.json` 的 lockfile 与真实 scripts 推断，默认带 `diff_check` 和 `validation.defaults.no_match: [diff_check]`；它们只是起点，第 3 步逐条按真实命令核对、改写），并在 `.agents/adoption/legacy/` 保存 Harness 将接管的 **managed legacy entry**；每个 legacy entry 的 byte-preserving 快照还要绑定 mode 与索引。立刻逐项核对索引 hash / mode / symlink target 与第 1 步基线；不一致就停止，不能继续接管。adoption 父目录/index/snapshot 出现 symlink 时必须 fail closed。若并发导致索引事务失败，整个 init 仍算失败；错误里列出的 append-only snapshot 是保留给恢复审查的证据，不得自动删除或把它误判成已完成接管。已存在任一 scaffold 目标时普通 `init` 必须零写入拒绝；不得用 `--force` 绕过尚未保真的入口。
+生成 `.agents/{manifest.yaml, knowledge/, playbooks/, adoption.md}` 骨架（起步 capabilities 按 `go.mod` / `Cargo.toml` / `package.json` 的 lockfile 与真实 scripts 推断，默认带 `diff_check` 和 `validation.defaults.no_match: [diff_check]`；它们只是起点，第 3 步逐条按真实命令核对、改写。`diff_check` 只看空白字符：没命中任何模块的代码改动由 `capabilities.test` 判定（harness-kit 自动追加），所以 `test` 必须是亲自跑通的真实测试命令；没有可自动运行的 `test` 时这类改动不会 ACCEPTED（`no-behavior-check`），init 也会提示），并在 `.agents/adoption/legacy/` 保存 Harness 将接管的 **managed legacy entry**；每个 legacy entry 的 byte-preserving 快照还要绑定 mode 与索引。立刻逐项核对索引 hash / mode / symlink target 与第 1 步基线；不一致就停止，不能继续接管。adoption 父目录/index/snapshot 出现 symlink 时必须 fail closed。若并发导致索引事务失败，整个 init 仍算失败；错误里列出的 append-only snapshot 是保留给恢复审查的证据，不得自动删除或把它误判成已完成接管。已存在任一 scaffold 目标时普通 `init` 必须零写入拒绝；不得用 `--force` 绕过尚未保真的入口。
 
 ## 3. 仓库考古 → 填 manifest（核心）
 

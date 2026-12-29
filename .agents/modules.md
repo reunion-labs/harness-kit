@@ -49,6 +49,7 @@
 - Pitfall: 保持纯函数：不碰 git / fs / 进程，只做 glob 匹配，方便单测
 - Pitfall: HARNESS_COVERED_GLOBS（.agents/**、生成入口、install-hooks 写的客户端配置）由 verify 判定，不算 unmapped / required-unmapped，全是这类路径的改动也不报 no-checks-selected；它们只免检、不挑选检查，模块仍可 owns 它们来加检查；manifest 的 validation.ci_configs（具体路径，不是 glob）同样算 Harness 路径
 - Pitfall: 改动的文件被可自动执行的 capability 的 run 命令引用时（脚本或目录前缀）选中该 capability；mutating / background 不选，manifest 里没当作 check 用到的 capability（setup、开发态启动器、发布脚本）也不选
+- Pitfall: 未命中模块的非文档改动，选出的 checks 全是空白检查（git diff --check）时追加 capabilities.test（reason=untested）；没有可自动运行的 test 就报 blocking 的 no-behavior-check，不猜别的命令。只在这个条件下生效：模块 checks、真实的 no_match / always、profile、纯文档或元数据改动的计划必须与 0.10.0 逐字节相同（计划指纹绑着戳），也不得让 0.10.0 拦下的改动变成通过
 
 ## git-diff — 安全收集 committed / staged / unstaged / untracked 改动并生成指纹
 - Entry: `src/git.ts`
@@ -138,6 +139,7 @@
 - Pitfall: runner 先用本机缓存的同版本 CLI（node 直接启动），没有或以非零退出才走 npx；缓存只由 node_modules 下已发布的单文件自己写（按内容比对），源码检出和本地构建不写；缓存目录只认绝对路径，shell 写法和 src/cli-cache.ts 必须一致；runner 不校验缓存内容，同一版本号发布后不得再改
 - Pitfall: 工作区与 SessionStart 初始指纹完全相同的 Stop 放行且不提示（reason=unchanged），不算门禁证据；thin 模式先看戳再看这条，戳仍覆盖时要记 stamp；hook 首次见到的会话若 source 为 compact / resume / fork 且工作区有改动，不记初始指纹
 - Pitfall: 同一份改动一个会话只拦一次：stop-guard 指纹相同就放行（不依赖客户端重跑标记），第一次提示未验证，之后静默，记 lifecycle reason=loop-exit，永远不算门禁证据；任何新改动照常再拦；范围算不出时记号必须带工作区指纹，不能是固定字符串
+- Pitfall: 新会话的 SessionStart 对上一个会话留下的未验收改动只提示一次、绝不拦截、不新增状态文件：在改写 task 记录之前读它和那个会话的 lastStop，只有 lastStop 是 loop-exit 或拦截、相对那条 task base 的指纹仍完全相同、且没有覆盖它的戳才提示；指纹一变（别人的提交、新改动）就不提示。Claude / Codex 输出 systemMessage + hookSpecificOutput.additionalContext，Cursor 输出 additional_context
 - Pitfall: 重复的 SessionStart 按 source 处理：compact、未知或缺失沿用 base；resume 仅在上次 Stop 正常放行且工作区干净时重记；只写会话文件，不得移动 latest 指针（会盖掉仍有效的交付戳）；沿用时任务记录不存在要补写
 - Pitfall: Stop 认戳先精确、后按内容：交付证据的 contentFingerprint（base + 各改动路径的磁盘内容）相同、base 和计划指纹未变即放行，用于 deliver 之后的 git add / commit；暂存内容与磁盘不同的路径（部分暂存）不算；deliver、evidence、ci 的结论只看精确指纹，不得改
 - Pitfall: 客户端配置里的外层 Stop 命令先把 stdin 读进变量再交给 runner，兜底的 stop_hook_active 守卫读这份副本（runner 读完 stdin 后崩溃也只拦一次），放行时同样提示未验证；改命令形状时把旧形状留在 isInstalledAgentHookCommand 的识别里，HARNESS_KIT_CMD override 放在 runner 调用之前
@@ -162,7 +164,7 @@
 - Pitfall: 引用闭包只把找不到仓内文件的纯路径提及降级为 unresolved（进 candidate hash、apply 时重比）；链接 / @import 缺失或在仓外、以及存在但不安全的目标仍 fail closed
 - Pitfall: 生成物判定统一走 isHarnessGenerated（生成标记开头或精确 CLAUDE.md stub），不要再各处写 startsWith(marker)
 - Pitfall: sync --adopt-existing 必须带 candidate+audit，只要会写入就核对回执，没有 legacy 入口也一样；只有纯 no-op 跳过
-- Pitfall: init 起步 manifest 按 go.mod / Cargo.toml / package.json 推断，不得退回固定 JS 模板；默认带 diff_check + validation.defaults.no_match
+- Pitfall: init 起步 manifest 按 go.mod / Cargo.toml / package.json 推断，不得退回固定 JS 模板；默认带 diff_check + validation.defaults.no_match；diff_check 只看空白，未映射的代码改动靠 capabilities.test 判定，没检测到 test 时 init 必须提示声明
 
 ## repository-upgrade — 平台无关的版本迁移规划、确定性状态与事务应用
 - Entry: `src/upgrade.ts`, `src/commands/upgrade.ts`
@@ -196,6 +198,7 @@
 - Checks: `test`, `typecheck`
 - Pitfall: verify --json 对 repo-controlled matcher/文件系统异常也必须只输出一份结构化失败报告
 - Pitfall: accept-contract 必须先校验 manifest，基线只能写 .agents/contracts 的安全普通文件
+- Pitfall: 契约快照漂移的下一步是 accept-contract-changes（required | agent，commands 是可直接执行的 accept-contract --repo . --id <id>），不是重跑；deliver 的文本 NEXT 把它排在重跑之前，结构化 nextActions 原样带上 verify 的这一项
 - Pitfall: doctor 的影响面 glob 检查用 planner 同款 picomatch（含点目录）逐个求值，owns 与 tests 的单个 glob 零命中都要报
 - Pitfall: verify 给 invariant / contract 的 check 注入任务 diff（snapshot 不注入）；verify / doctor 报 ERR 时 nextActions 必须有 required 项，不能显示 nothing required；说明性信息要放在 NEXT ACTIONS 之前
 - Pitfall: validation.ci_configs 免掉了 unmapped，所以 verify 必须检查它们：每个文件都存在，且至少一个还有 harness-kit … ci 调用（文本匹配）
