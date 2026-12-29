@@ -19,7 +19,10 @@ import { join } from "node:path";
  *   `XDG_CONFIG_HOME` are sandbox directories;
  * - config, repository location and identity passed in the environment
  *   (`GIT_CONFIG_COUNT`, `GIT_DIR`, `GIT_INDEX_FILE`, `GIT_AUTHOR_*`, ...), as
- *   set for example while a git hook runs the test suite.
+ *   set for example while a git hook runs the test suite;
+ * - the user's real client directories: with `HOME` replaced and `CODEX_HOME`
+ *   dropped, nothing a test installs or removes can land in `~/.codex`,
+ *   `~/.claude` or `~/.cursor`.
  */
 export interface GitSandbox {
   root: string;
@@ -35,6 +38,13 @@ export interface GitSandbox {
 
 /** `GIT_*` variables that say where git's own programs are, not how a repository behaves. */
 const KEPT_GIT_VARIABLES = new Set(["GIT_EXEC_PATH"]);
+
+/**
+ * Variables that point a client at the user's real configuration directory.
+ * With `HOME` replaced, install-hooks and `--remove` resolve the Codex home
+ * under the sandbox; a host that exports one of these must not undo that.
+ */
+const HOST_CLIENT_HOMES = new Set(["CODEX_HOME", "ORCA_CODEX_HOME", "ORCA_WORKTREE_ID"]);
 
 export function createGitSandbox(): GitSandbox {
   const root = mkdtempSync(join(tmpdir(), "hk-git-sandbox-"));
@@ -63,6 +73,7 @@ export function gitSandboxEnv(base: NodeJS.ProcessEnv, sandbox: GitSandbox): Nod
   const env: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(base)) {
     if (key.startsWith("GIT_") && !KEPT_GIT_VARIABLES.has(key)) continue;
+    if (HOST_CLIENT_HOMES.has(key)) continue;
     env[key] = value;
   }
   return {

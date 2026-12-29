@@ -202,6 +202,11 @@ test("hook and onboarding help describe the default thin Stop and the pinned ver
   assert.match(install.stdout, /Stop requires an\s+accepted deliver stamp/);
   assert.doesNotMatch(install.stdout, /run-checks \+ verify\s+gate/);
 
+  // What runs without a selector, how to take the hooks out again, and which clients are frozen.
+  assert.match(install.stdout, /--git +native Git hooks \(pre-commit, pre-push\); what\s+install-hooks installs when neither --git nor --stop\s+is given/);
+  assert.match(install.stdout, /--remove +remove what harness-kit installed instead of\s+installing: session hooks with --stop, native Git\s+hooks with --git, both with neither\./);
+  assert.match(install.stdout, /Claude Code: fully supported\. Cursor, Codex: frozen\s+\(fixes for breakage and security only, no new\s+features\)/);
+
   const onboard = spawnSync(TSX, [CLI, "onboard", "--help"], { encoding: "utf8" });
   assert.equal(onboard.status, 0);
   assert.match(onboard.stdout, /pins this exact\s+version/);

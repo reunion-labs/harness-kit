@@ -42,8 +42,9 @@ Commands:
                                    sources
   accept-contract [options]        record current contract fingerprint(s) as the
                                    accepted baseline (after an intended change)
-  install-hooks [options]          install git hooks and/or agent SessionStart +
-                                   Stop hooks (Stop requires an accepted deliver
+  install-hooks [options]          install, or with --remove take out, native
+                                   Git hooks and/or agent SessionStart + Stop
+                                   hooks (Stop requires an accepted deliver
                                    stamp)
   onboard                          print the erzhe-harness-init skill for an
                                    agent to follow (pins this exact version)
@@ -415,22 +416,32 @@ Definition:
 ## install-hooks
 Usage: harness-kit install-hooks [options]
 
-install git hooks and/or agent SessionStart + Stop hooks (Stop requires an
-accepted deliver stamp)
+install, or with --remove take out, native Git hooks and/or agent SessionStart +
+Stop hooks (Stop requires an accepted deliver stamp)
 
 Options:
   -C, --repo <dir>          target repo dir (default: current directory)
-  --git                     install git hooks (default when no selector given)
-  --stop                    install agent SessionStart + Stop hooks (Claude Code
-                            / Cursor / Codex)
+  --git                     native Git hooks (pre-commit, pre-push); what
+                            install-hooks installs when neither --git nor --stop
+                            is given
+  --stop                    agent SessionStart + Stop hooks, the session gate.
+                            Claude Code: fully supported. Cursor, Codex: frozen
+                            (fixes for breakage and security only, no new
+                            features)
   --agents <list>           comma list of agent tools for --stop:
                             claude,cursor,codex (default: all)
+  --remove                  remove what harness-kit installed instead of
+                            installing: session hooks with --stop, native Git
+                            hooks with --git, both with neither. Entries and
+                            files of others are left untouched; safe to repeat
+                            (default: false)
   --force                   refresh harness-kit-managed hooks; never overwrite
                             foreign hooks (default: false)
   --allow-shared-git-hooks  acknowledge native hooks affect every linked
-                            worktree (default: false)
+                            worktree (installing and removing) (default: false)
   --allow-user-dispatcher   allow the safe CODEX_HOME dispatcher required by
-                            Codex in linked worktrees (default: false)
+                            Codex in linked worktrees; with --remove, allow
+                            removing it from CODEX_HOME (default: false)
   -h, --help                display help for command
 
 Definition:
@@ -440,6 +451,7 @@ Definition:
     --git
     --stop
     --agents <list>
+    --remove  [default: false]
     --force  [default: false]
     --allow-shared-git-hooks  [default: false]
     --allow-user-dispatcher  [default: false]

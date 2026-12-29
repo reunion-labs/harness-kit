@@ -1,6 +1,6 @@
 # A stale review is advisory; `--json` gets one result vocabulary
 
-Date: 2026-12-29 (not released yet; the version is decided with the next change)
+Date: 2026-12-29 (0.11.0)
 
 ## Problems
 

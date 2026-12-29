@@ -74,6 +74,25 @@ test("the repository impact map records lock-pinned commands and task-scoped del
   assert.ok(freshness?.must_know?.some((note) => /review-missing、source-missing、authority-changed、orphan-review/.test(note)));
 });
 
+test("the repository impact map records how hooks are removed and which clients are frozen", () => {
+  const manifest = loadManifest(REPO);
+  const hooks = manifest.modules?.find((item) => item.name === "agent-hooks");
+  for (const file of ["src/commands/remove-hooks.ts", "src/hook-removal.ts", "src/json-splice.ts", "src/agent-support.ts"]) assert.ok(hooks?.owns?.includes(file), file);
+  assert.ok(hooks?.tests?.includes("test/remove-hooks.test.ts"));
+  // 0.11.0: one statement of the support status, and a way out.
+  assert.ok(hooks?.must_know?.some((note) => /客户端支持状态只写在 src\/agent-support\.ts：Claude Code 完整支持；Cursor、Codex 冻结/.test(note)));
+  assert.ok(hooks?.must_know?.some((note) => /install-hooks 不带 --git \/ --stop 时装的是原生 Git hooks/.test(note)));
+  assert.ok(hooks?.pitfalls?.some((pitfall) => /冻结的客户端不加功能也不改行为/.test(pitfall)));
+  assert.ok(hooks?.pitfalls?.some((pitfall) => /客户端配置按 JSON 文本剪除.*逐字节保留/.test(pitfall)));
+  assert.ok(hooks?.pitfalls?.some((pitfall) => /--remove 默认不写 CODEX_HOME.*必须带 --allow-user-dispatcher/.test(pitfall)));
+  assert.ok(hooks?.pitfalls?.some((pitfall) => /拿不准是不是自己的就保留/.test(pitfall)));
+
+  const route = manifest.routing?.find((item) => item.when === "改 Agent Hook 的安装 / 卸载 / 客户端支持状态");
+  assert.ok(route?.read?.includes("src/commands/remove-hooks.ts"));
+  assert.ok(route?.dont_assume?.some((note) => /绝不在测试或手工试跑里碰真实的用户目录/.test(note)));
+  assert.ok(route?.dont_assume?.some((note) => /install-hooks 没有 --json.*带 --json 的命令仍是 12 个/.test(note)));
+});
+
 test("the repository impact map records lifecycle proof, landing evidence, and pinned onboarding decisions", () => {
   const manifest = loadManifest(REPO);
   const module = (name: string) => manifest.modules?.find((item) => item.name === name);

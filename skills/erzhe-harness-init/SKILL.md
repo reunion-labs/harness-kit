@@ -128,7 +128,7 @@ harness-kit verify
 
 门禁不会无限拦截：宿主不带登录 shell 的 PATH（例如从 Dock 打开的 Cursor）时，runner 会自己去 nvm / Volta / fnm / asdf / mise / Homebrew 找 `npx`；还是跑不起来，提示里写明原因。registry / npx 不可用时，SessionStart 不报错，Stop 只有在工作区和这个会话记下的状态完全一样时才不出声：有改动时每份改动每个会话只拦一次；工作区干净但 runner 没记下会话开始时的状态（不知道它有没有提交过）时，放行并提示一次“本会话的提交未验证”；runner 文件缺失或异常退出时，客户端配置里的外层兜底同样每轮只拦一次，放行时提示未验证；CLI 可用但这个会话交付不了（例如只读的 `claude -p`）时，同一份改动只拦一次，下一次放行并记为 lifecycle `loop-exit`，之后不再提示。工作区和会话开始时一样的对话不拦也不提示（别的会话同时在改、或中途 `git pull` / 切分支后就不一样了：每变一次拦一次）。runner 平时用本机缓存的同版本 CLI，不再每轮启动 npx。这些放行都**不是**交付证据：照实告诉用户改动未验证，`loop-exit` 后 hooks 显示 DEGRADED，直到下一次真实交付。
 
-1. 只为当前真正使用的客户端安装 SessionStart/Stop hooks，并把 `claude`、`cursor` 或 `codex` 显式传给 `--agents`；不要因为 CLI 支持多个客户端就默认全装。
+1. 只为当前真正使用的客户端安装 SessionStart/Stop hooks，并把 `claude`、`cursor` 或 `codex` 显式传给 `--agents`；不要因为 CLI 支持多个客户端就默认全装。支持状态：Claude Code 完整支持；Cursor 和 Codex 已冻结（代码保留、行为不变，只修会坏的和安全相关的问题，不加新功能），给它们安装时输出里会有一行提示。不带 `--stop` 的 `install-hooks` 装的是原生 Git hooks，不是会话门禁。要卸载时用 `install-hooks --repo . --remove`：只拿掉 harness-kit 自己装的条目和文件，可以重复执行。
 2. 运行 `git rev-parse --absolute-git-dir` 和 `git rev-parse --path-format=absolute --git-common-dir`。两个规范化路径相同就是普通 worktree；不同才是真正的 linked worktree。不能只看根目录 `.git` 是否为文件，因为 submodule 也是这种外观。
 3. Claude Code、Cursor 和普通 worktree 里的 Codex 使用项目级安装，例如 `harness-kit install-hooks --repo . --stop --agents codex`。如果当前客户端是 Codex 且两个 Git 路径不同，直接使用安全 fallback：
 

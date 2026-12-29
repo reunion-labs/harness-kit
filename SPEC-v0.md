@@ -277,7 +277,7 @@ GAPS 不计入失败，但会打印数量（`verify: OK (N gap(s))`）。配套*
 | `harness doctor` | 开发期体检：完整性 + 漂移 + 新鲜度 + 技术债 + 影响面 owns 空匹配 / playbook 存在性 |
 | `harness verify [--json]` | 本地/CI 门禁：跑全部可执行 checks，任一失败即 fail；JSON 为单文档稳定协议 |
 | `harness accept-contract [--id]` | 把当前契约指纹记为已接受基线（有意变更后显式跑，与 sync 分开） |
-| `harness install-hooks [--git] [--stop] [--agents ...] [--allow-shared-git-hooks] [--allow-user-dispatcher]` | 装 Agent hooks；Codex linked-worktree 的用户分发器必须显式允许，原生 Git hooks 默认只在单 worktree/default path/无第三方冲突时写入 |
+| `harness install-hooks [--git] [--stop] [--agents ...] [--remove] [--allow-shared-git-hooks] [--allow-user-dispatcher]` | 装 Agent hooks；Codex linked-worktree 的用户分发器必须显式允许，原生 Git hooks 默认只在单 worktree/default path/无第三方冲突时写入；不带 `--git` / `--stop` 时装的是原生 Git hooks，不是会话门禁；`--remove` 卸载 harness-kit 自己装的 hook（见 §10） |
 | `harness plan-checks [--base] [--profile]` | 算影响面：把 diff 映射到模块、选出该跑的 checks、列出 gap；只算不跑（见 §10） |
 | `harness run-checks [--base] [--profile] [--waive <kind> --where <scope> --reason ...]` | 跑选中的 checks，持久化证据；失败或未解决的 blocking gap → 非零退出 |
 | `harness evidence [--session] [--json]` | 查看当前 worktree 最近一次（或指定 session）的验收证据 |
@@ -426,6 +426,34 @@ Harness 自己生成、安装或保存的路径（`.agents/**`，包括 check �
   故障期间 runner 看不到已提交但未交付的改动，它们由 CLI 恢复后的下一次 Stop 和 deliver 判定。
 - 客户端配置里的外层 Stop 命令（`INPUT="$(cat)"; printf '%s' "$INPUT" | runner || { printf '%s' "$INPUT" | grep -Eq '"stop_hook_active"…true' && <放行提示>; } || printf <block>`）先把 hook 输入读进变量，再把副本交给 runner。runner 文件缺失、`git rev-parse` 失败，或 runner 读完输入后异常退出（被信号杀掉、被手改）时，兜底读的仍是同一份输入，所以每轮最多拦一次。拦截文案要求手动跑 AGENTS.md 里钉版本的 deliver，跑不了就照实说未验证再停一次；客户端重跑时放行，并像 runner 自己的放行一样提示“未验证”：Claude Code 收到 `systemMessage`，Codex 在 stderr 看到提示。Cursor 由 `loop_limit` 限制循环，外层不加这层判断。0.8.1 的 `runner || grep … || printf` 和 0.8.0 及以前的无条件兜底仍识别为受管，重装或 upgrade 时原位替换。本地 `HARNESS_KIT_CMD=…` override 写在 runner 调用（`bash …`）之前；写在整条命令最前面时到不了 runner，不算已安装的 Harness 命令。runner 在终端里手动运行时（stdin 是 TTY）把输入当成 `{}`，不会卡在 `cat` 上。
 - CLI 能跑时，同一份改动在一个会话里只拦一次：拦截后的 Stop 若改动指纹与上次拦截完全相同（Agent 在这个会话里没法 deliver，也没再改文件），放行并记为 lifecycle `reason: loop-exit`，不要求客户端带重跑标记。第一次这样放行时提示“未验证”：Claude Code 收到 `systemMessage`、Cursor 收到 `{}`、Codex 在 stderr 看到提示；之后同一指纹的 Stop 静默放行，不再提示。`loop-exit` 永远不算门禁证据，Hook 状态显示 DEGRADED，直到下一次真实交付。只要文件有任何变化，就照常再拦。上次拦截的指纹和是否已提示按客户端会话记在 Git admin dir（`stop-guard-<token>.json`，24 小时过期，过期后同一份改动会再拦一次），不依赖 SessionStart；Stop 因干净工作区或戳放行时清掉。改动范围算不出来时（例如任务 base 的提交已被 amend 并清理），记的是「`(scope-error)` 加工作区相对 HEAD 的指纹」，所以之后每一次新的改动仍然各拦一次；只有连 HEAD 都读不出时才退回固定记号。
+
+**客户端支持状态**（0.11.0 起）。事实来源是 `src/agent-support.ts`；`install-hooks --help`、README 和这里的表都从它来，`test/agent-support.test.ts` 核对三处一致：
+
+| 客户端 | 状态 | 含义 |
+| --- | --- | --- |
+| Claude Code | 完整支持 | 会话门禁按它开发和维护 |
+| Cursor | 冻结 | 代码保留、行为不变；只修会坏的和安全相关的问题，不加新功能 |
+| Codex | 冻结 | 代码保留、行为不变；只修会坏的和安全相关的问题，不加新功能 |
+
+- 冻结的含义：不删任何代码路径，不改现有行为，`--agents` 的默认值仍是全部三个客户端。给 Cursor 或 Codex 安装会话 hook 时，输出里加一行冻结提示，不影响退出码。
+- `install-hooks --remove` 对三个客户端都可用。
+- **Cursor 的一个已知缺口，没有修**：Cursor 的开会话 hook（`sessionStart`）是异步触发的，Agent 可以抢在 hook 记下初始状态之前改文件。这些文件会被当成接手时就有的改动，之后的 Stop 不拦。这一条只从 Cursor 的文档和本仓的代码推出，没有实测。
+
+**卸载（`install-hooks --remove`，0.11.0 起）**：把 harness-kit 自己装的东西拿掉，别人的东西一个字节不动。只输出给人看的文本，没有 `--json`。
+
+- **范围**：`--remove --stop` 只卸会话 hook（可用 `--agents` 限定客户端）；`--remove --git` 只卸原生 Git hook；只写 `--remove` 两类都卸。和 `--force` 同时给出是错误。
+- **认“自己的”**：会话 hook 用安装和 `verify` 的同一套识别（`isInstalledAgentHookCommand`，含旧写法和 `HARNESS_KIT_CMD` 前缀）；原生 Git hook 和 runner 看 harness-kit 的标记。
+- **客户端配置**（`.claude/settings.json`、`.cursor/hooks.json`、`.codex/hooks.json`）：只删自己的条目。删除按 JSON 文本剪除，不重新序列化，所以别人的条目、其他键和它们的缩进逐字节保留。只装过 harness-kit 条目的 hook 数组、`hooks` 对象随条目一起删；文件里没有别的内容了（Cursor 的 `"version": 1` 不算内容）就删掉文件，目录空了也一起删。读不成 JSON 对象的文件、软链接、对象里有重名键的文件都不编辑：里面提到 runner 时报错退出 1，否则原样留下。
+- **`.codex/config.toml`**：只删 `[features]` 下带 harness-kit 标记注释的 `hooks = true`。`.codex/hooks.json` 里还有别人的 hook 时保留并说明；没有标记的设置不动。`[features]` 表头保留，即使表里已经空了：分不清它是安装时追加的还是原来就有的，空表不设置任何东西。只有文件里除了这三行什么都没有时才删文件。
+- **runner**：带 harness-kit 标记，且 `.claude/settings.json`、`.claude/settings.local.json`、`.cursor/hooks.json`、`.codex/hooks.json` 都不再提到它、当前 worktree 也没有 Codex 登记时才删。
+- **原生 Git hook**：只在仓库自己的 hooks 目录里删带标记的 `pre-commit` / `pre-push`。目录被多个 worktree 共用时必须带 `--allow-shared-git-hooks`，否则拒绝并退出 1。
+- **Codex 用户级分发器**：
+  - 默认只删当前 worktree 在其 Git 管理目录里的登记，不写 `CODEX_HOME`；没有登记时分发器对这个 worktree 是空操作。输出里说明用户目录留下了什么，并给出一并删除的命令。
+  - 带 `--allow-user-dispatcher`（和安装用同一个确认参数）才删 `CODEX_HOME` 里的分发器程序和用户级 `hooks.json` 中完全匹配的两组条目，其余条目逐字节保留。`hooks.json` 里还留着一组提到分发器但不完全匹配的条目（被人改过）时，分发器程序保留并说明，免得 Codex 去调用一个已经删掉的文件。
+  - 登记存在各 worktree 自己的 Git 管理目录里，`CODEX_HOME` 里没有清单。同一仓库的其他 worktree 还有登记文件时保留分发器并列出它们，登记文件读不出来也算；其他仓库的登记看不到，输出里明说。
+  - `CODEX_HOME` 不存在时不创建。里面的文件是软链接这类安装器不会写的形态时不检查也不改：默认只报告保留，带 `--allow-user-dispatcher` 时算没卸成，退出 1。
+- **幂等**：没有要卸的时逐项报告“本来就没有”，退出 0。
+- **卸完之后**：会话 hook 本来就是可选的，`verify` / `deliver` / `ci` 照常；`upgrade` 只刷新仍然装着的客户端，不会把卸掉的装回来。
 
 **会话中途刷新 Hook**：SessionStart 把会话绑定到当时的配置指纹，以后配置变了旧证据就不再背书。upgrade 或 install-hooks 在会话中途换了 runner（以及 Harness 自己的配置条目）时，Stop 在以下条件都满足时把会话重新绑定到当前配置（lifecycle `stop.rebound: true`），同一会话照样能证明 `hookActive`：当前配置指纹存在（runner 正是运行中的这个版本的受管脚本，所以这次 Stop 确实经过新 runner）；客户端项目配置去掉 Harness 自己的 hook 条目后，与 SessionStart 时一致（0.8.1 起 SessionStart 记录 `hookForeignFingerprint`；更早的会话用会话 base 提交里的配置比对）。有第三方 hook 改动、配置读不出来，或者是 linked worktree 的 Codex，都不重新绑定，仍要在新会话里证明。
 

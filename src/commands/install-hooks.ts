@@ -6,7 +6,11 @@ import { GIT_REQUIRES, gitVersionProblem } from "../git";
 import { err, info, ok, warn, writeText } from "../util";
 import { ALL_AGENTS, AgentTool, installStopHooks } from "./stop-hooks";
 
-const MARK = "harness-kit-managed-hook";
+/** In every native Git hook install-hooks writes. */
+export const MANAGED_GIT_HOOK_MARK = "harness-kit-managed-hook";
+const MARK = MANAGED_GIT_HOOK_MARK;
+/** The native Git hooks install-hooks writes. */
+export const MANAGED_GIT_HOOKS = ["pre-commit", "pre-push"] as const;
 
 export interface InstallHooksOpts {
   force?: boolean;

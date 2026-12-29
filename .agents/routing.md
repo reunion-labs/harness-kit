@@ -63,6 +63,15 @@ Find the change-type that matches your task and follow that row before editing.
 - Do NOT assume: 复核过期（content-changed / sources-changed）只提示，不影响 verify / deliver / ci；仍然拦的是 review-missing / source-missing / authority-changed / orphan-review
 - Minimum verification: `test`, `typecheck`
 
+## 改 Agent Hook 的安装 / 卸载 / 客户端支持状态
+- Read first: `src/commands/install-hooks.ts`, `src/commands/remove-hooks.ts`, `src/commands/stop-hooks.ts`, `src/codex-linked-hooks.ts`, `src/agent-support.ts`, `test/remove-hooks.test.ts`
+- Entry points: `src/commands/install-hooks.ts`
+- Do NOT assume: Cursor 和 Codex 已冻结：不删代码、不改现有行为、不加新功能，只修会坏的和安全相关的问题
+- Do NOT assume: 卸载只删 harness-kit 自己的条目和文件，别人的逐字节保留；CODEX_HOME 只有带 --allow-user-dispatcher 才写
+- Do NOT assume: install-hooks 没有 --json，--remove 的结果只输出文本；带 --json 的命令仍是 12 个
+- Do NOT assume: 绝不在测试或手工试跑里碰真实的用户目录（~/.codex、~/.claude、~/.cursor、~/.cache/harness-kit）：用临时 HOME 和临时 CODEX_HOME
+- Minimum verification: `test`, `typecheck`
+
 ## 加 / 改测试
 - Read first: `test`, `src`
 - Entry points: `test`

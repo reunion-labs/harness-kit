@@ -1,6 +1,6 @@
 # A pull request gate, a contract for what pipelines call, and tests that own their git environment
 
-Date: 2026-12-29 (no release; CLI behavior unchanged)
+Date: 2026-12-29 (0.11.0; CLI behavior unchanged by this entry)
 
 ## Problems
 

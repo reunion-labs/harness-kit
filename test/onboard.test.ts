@@ -242,6 +242,13 @@ test("onboard and check-loop say a stale review is advisory, and which review pr
   assert.match(out, /从没复核过的 `authority`、缺失的绑定源、改过的 `authority` 仍然是 required/);
 });
 
+test("onboard states which clients are frozen, what plain install-hooks installs, and how to take the hooks out", () => {
+  const { out } = captureStdout(onboardCmd);
+  assert.match(out, /支持状态：Claude Code 完整支持；Cursor 和 Codex 已冻结（代码保留、行为不变，只修会坏的和安全相关的问题，不加新功能）/);
+  assert.match(out, /不带 `--stop` 的 `install-hooks` 装的是原生 Git hooks，不是会话门禁/);
+  assert.match(out, /要卸载时用 `install-hooks --repo \. --remove`：只拿掉 harness-kit 自己装的条目和文件，可以重复执行/);
+});
+
 test("onboard and check-loop place the CI gate after the local loop", () => {
   const onboard = captureStdout(onboardCmd).out;
   // Onboarding leaves CI to the team, but says what a CI job runs when asked.

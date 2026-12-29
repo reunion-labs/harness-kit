@@ -124,10 +124,21 @@
 
 ## agent-hooks — Claude Code / Cursor / Codex 的 SessionStart + Stop 生命周期门禁
 - Entry: `src/commands/hook-event.ts`
-- Owns (prod): `src/commands/install-hooks.ts`, `src/commands/stop-hooks.ts`, `src/commands/hook-event.ts`, `src/hook-status.ts`, `src/codex-linked-hooks.ts`, `src/cli-cache.ts`
-- Tests: `test/install-hooks.test.ts`, `test/hook-event.test.ts`, `test/codex-linked-hooks.test.ts`, `test/cli-cache.test.ts`
+- Owns (prod): `src/commands/install-hooks.ts`, `src/commands/remove-hooks.ts`, `src/commands/stop-hooks.ts`, `src/commands/hook-event.ts`, `src/hook-status.ts`, `src/hook-removal.ts`, `src/json-splice.ts`, `src/agent-support.ts`, `src/codex-linked-hooks.ts`, `src/cli-cache.ts`
+- Tests: `test/install-hooks.test.ts`, `test/remove-hooks.test.ts`, `test/json-splice.test.ts`, `test/agent-support.test.ts`, `test/hook-event.test.ts`, `test/codex-linked-hooks.test.ts`, `test/cli-cache.test.ts`
 - Checks: `test`, `typecheck`
 - Test touch: `required`
+- Must know: 客户端支持状态只写在 src/agent-support.ts：Claude Code 完整支持；Cursor、Codex 冻结（代码保留、行为不变，只修会坏的和安全相关的问题，不加新功能）。帮助文本从它生成，README 和 SPEC 的表由 test/agent-support.test.ts 比对
+- Must know: install-hooks 不带 --git / --stop 时装的是原生 Git hooks（一直如此，没有改）；install-hooks --remove 不带选择器时两类都卸
+- Must know: 卸载在 src/commands/remove-hooks.ts：只拿掉 harness-kit 自己的条目和文件，逐项报告删了什么、留了什么和原因、本来就没有什么；可重复执行，退出码 0；有自己的东西没卸掉才是 1
+- Pitfall: 冻结的客户端不加功能也不改行为：新能力只做 Claude Code；给 Cursor / Codex 的安装路径只动修复和安全问题，冻结提示不能影响退出码
+- Pitfall: 卸载认“自己的”必须和安装、verify 用同一套识别（isInstalledAgentHookCommand，含旧写法）；改识别规则时两边一起改，否则旧版本装的条目卸不掉
+- Pitfall: 客户端配置按 JSON 文本剪除（src/json-splice.ts），不要 JSON.parse 后重新序列化：别人的条目、键和缩进要逐字节保留；文件里没有别的内容才删文件
+- Pitfall: runner 最后删，且只在没有任何客户端配置（含 .claude/settings.local.json）和 Codex 登记引用它时删；.codex/config.toml 只删 [features] 下带标记注释的 hooks = true，别人的 Codex hook 还在时保留，[features] 表头不删（分不清是谁写的）
+- Pitfall: 拿不准是不是自己的就保留：读不成 JSON 的配置、软链接、重名键、被改过的用户级分发器条目、读不出来的其他 worktree 登记，都不动并说明原因；只有确认是自己的东西没卸掉才退出 1
+- Pitfall: --remove 默认不写 CODEX_HOME，只删本 worktree 在 Git admin dir 里的登记；删用户级分发器必须带 --allow-user-dispatcher，同仓库其他 worktree 还有登记时保留。登记没有集中清单，别的仓库的登记看不到，输出里必须明说
+- Pitfall: 原生 Git hook 的卸载和安装用同一个确认：hooks 目录被多个 worktree 共用时没有 --allow-shared-git-hooks 就拒绝
+- Pitfall: 测试和手工试跑绝不碰真实的 ~/.codex、~/.claude、~/.cursor：git-sandbox 换了 HOME 并去掉宿主的 CODEX_HOME / ORCA_*，涉及用户级分发器的用例一律显式设临时 CODEX_HOME
 - Pitfall: Claude/Codex 用 stdout JSON decision=block；Cursor 用 stdout JSON followup_message
 - Pitfall: Stop 默认 thin（查 stamp），HARNESS_KIT_STOP_MODE=execute 才内嵌重跑；禁止因缺 SessionStart 要求新会话
 - Pitfall: 每次 Stop 都记 lifecycle 观察，thin 放行时绑定它接受的 deliver 戳；记录不得移动 manual latest 指针，也不得改变放行或拦截结论
@@ -163,6 +174,7 @@
 - Checks: `test`, `typecheck`
 - Test touch: `required`
 - Pitfall: 接管授权必须在同一次 preflight 上完成，不能先 inspect 再另一次 write 留 TOCTOU 缝隙
+- Pitfall: removeManagedFile 只删调用方检查过的那份字节：先把文件改名挪开，再核对 inode 和内容，不符就放回；软链接、目录、仓外路径一律拒绝
 - Pitfall: audit bundle/receipt 必须在仓外且内容寻址；apply 重新渲染核对，不能把候选当任意写入源
 - Pitfall: init 非 force 要先统一预检全部 scaffold；legacy 文件 mode 与 guidance 的原位字节/拓扑都必须进入审计绑定
 - Pitfall: guidance 普通文件必须走仓库范围的 O_NOFOLLOW + inode 绑定读取；不能 lstat 后直接按路径 read 留软链接替换窗口

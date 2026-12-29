@@ -1,6 +1,7 @@
 import { chmodSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import pkg from "../../package.json";
+import { frozenAgentNotice } from "../agent-support";
 import { cacheRunningCli } from "../cli-cache";
 import {
   commitCodexLinkedInstall,
@@ -17,7 +18,8 @@ import { err, info, ok, warn } from "../util";
 export type AgentTool = "claude" | "cursor" | "codex";
 export const ALL_AGENTS: AgentTool[] = ["claude", "cursor", "codex"];
 
-const SCRIPT_REL = ".agents/hooks/harness-agent-hook.sh";
+export const AGENT_HOOK_RUNNER_REL = ".agents/hooks/harness-agent-hook.sh";
+const SCRIPT_REL = AGENT_HOOK_RUNNER_REL;
 export const AGENT_HOOK_RUNNER_MARK = "harness-kit-managed-hook (agent-lifecycle)";
 const SCRIPT_MARK = AGENT_HOOK_RUNNER_MARK;
 
@@ -370,7 +372,8 @@ function readJson(raw: string | null): Record<string, unknown> | null {
   }
 }
 
-function isManagedHook(hook: unknown, agent: "claude" | "codex", event: "session-start" | "stop"): boolean {
+/** A hook entry of a Claude Code / Codex group that this installer wrote, current or legacy shape. */
+export function isManagedHook(hook: unknown, agent: "claude" | "codex", event: "session-start" | "stop"): boolean {
   return (hook as { type?: unknown })?.type === "command" &&
     typeof (hook as { command?: unknown })?.command === "string" &&
     isInstalledAgentHookCommand((hook as { command: string }).command, agent, event);
@@ -457,7 +460,8 @@ export function foreignAgentHookConfig(rel: string, content: string | null, agen
   return canonicalJson({ ...json, hooks: foreign });
 }
 
-function cursorHasOurs(hook: unknown, event: "session-start" | "stop"): boolean {
+/** A Cursor hook entry that this installer wrote, current or legacy shape. */
+export function cursorHasOurs(hook: unknown, event: "session-start" | "stop"): boolean {
   return typeof (hook as { command?: unknown })?.command === "string" &&
     isInstalledAgentHookCommand((hook as { command: string }).command, "cursor", event);
 }
@@ -703,6 +707,10 @@ export function installStopHooks(
       ok("codex: installed SessionStart + Stop hooks -> .codex/hooks.json");
     }
   }
+
+  // Says so and changes nothing else: a frozen client installs and exits exactly as before.
+  const frozen = frozenAgentNotice(agents);
+  if (frozen) warn(frozen);
 
   if (agents.includes("codex")) {
     warn(

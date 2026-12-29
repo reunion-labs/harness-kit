@@ -10,6 +10,7 @@ import { checkLoopCmd } from "./commands/check-loop";
 import { evidenceCmd } from "./commands/evidence";
 import { hookEventCmd } from "./commands/hook-event";
 import { installHooksCmd } from "./commands/install-hooks";
+import { removeHooksCmd } from "./commands/remove-hooks";
 import { onboardCmd } from "./commands/onboard";
 import { planChecksCmd } from "./commands/plan-checks";
 import { runChecksCmd } from "./commands/run-checks";
@@ -21,6 +22,7 @@ import { deliverCmd } from "./commands/deliver";
 import { CI_EXIT, ciCmd } from "./commands/ci";
 import { taskStartCmd, taskStatusCmd } from "./commands/task";
 import { ALL_AGENTS, type AgentTool } from "./commands/stop-hooks";
+import { agentSupportSummary } from "./agent-support";
 import { jsonRequested, runJsonCommand, writeUsageErrorReport } from "./command-result";
 
 function guard(fn: () => void | number): void {
@@ -294,29 +296,48 @@ export function buildProgram(): Command {
 
   program
     .command("install-hooks")
-    .description("install git hooks and/or agent SessionStart + Stop hooks (Stop requires an accepted deliver stamp)")
+    .description(
+      "install, or with --remove take out, native Git hooks and/or agent SessionStart + Stop hooks (Stop requires an accepted deliver stamp)",
+    )
     .option("-C, --repo <dir>", "target repo dir (default: current directory)")
-    .option("--git", "install git hooks (default when no selector given)")
-    .option("--stop", "install agent SessionStart + Stop hooks (Claude Code / Cursor / Codex)")
+    .option("--git", "native Git hooks (pre-commit, pre-push); what install-hooks installs when neither --git nor --stop is given")
+    .option("--stop", `agent SessionStart + Stop hooks, the session gate. ${agentSupportSummary()}`)
     .option("--agents <list>", "comma list of agent tools for --stop: claude,cursor,codex (default: all)")
+    .option(
+      "--remove",
+      "remove what harness-kit installed instead of installing: session hooks with --stop, native Git hooks with --git, both with neither. " +
+        "Entries and files of others are left untouched; safe to repeat",
+      false,
+    )
     .option("--force", "refresh harness-kit-managed hooks; never overwrite foreign hooks", false)
-    .option("--allow-shared-git-hooks", "acknowledge native hooks affect every linked worktree", false)
+    .option("--allow-shared-git-hooks", "acknowledge native hooks affect every linked worktree (installing and removing)", false)
     .option(
       "--allow-user-dispatcher",
-      "allow the safe CODEX_HOME dispatcher required by Codex in linked worktrees",
+      "allow the safe CODEX_HOME dispatcher required by Codex in linked worktrees; with --remove, allow removing it from CODEX_HOME",
       false,
     )
     .action((o) =>
-      guard(() =>
-        installHooksCmd(repoOf(o), {
+      guard(() => {
+        const agents = o.agents ? agentList(String(o.agents)) : undefined;
+        if (o.remove) {
+          if (o.force) throw new Error("--force refreshes installed hooks and has no meaning with --remove");
+          return removeHooksCmd(repoOf(o), {
+            git: o.git,
+            stop: o.stop,
+            agents,
+            allowSharedGitHooks: o.allowSharedGitHooks,
+            allowUserDispatcher: o.allowUserDispatcher,
+          });
+        }
+        return installHooksCmd(repoOf(o), {
           force: o.force,
           git: o.git,
           stop: o.stop,
-          agents: o.agents ? agentList(String(o.agents)) : undefined,
+          agents,
           allowSharedGitHooks: o.allowSharedGitHooks,
           allowUserDispatcher: o.allowUserDispatcher,
-        }),
-      ),
+        });
+      }),
     );
 
   program

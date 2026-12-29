@@ -157,6 +157,10 @@ test("the sandbox environment drops every host git variable except where git's p
       GIT_CONFIG_PARAMETERS: "'commit.gpgsign=true'",
       GIT_AUTHOR_NAME: "Someone",
       GIT_COMMITTER_DATE: "2001-01-01T00:00:00Z",
+      // Where a host says its real Codex home is: hooks tests must never reach it.
+      CODEX_HOME: "/home/someone/.codex",
+      ORCA_CODEX_HOME: "/home/someone/.orca/codex",
+      ORCA_WORKTREE_ID: "w1",
     },
     GIT_SANDBOX,
   );
