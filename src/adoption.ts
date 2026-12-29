@@ -25,7 +25,7 @@ import { lockedHarnessVersion } from "./harness-cli";
 import { loadManifest, MANIFEST_REL, validateManifest, type Manifest } from "./manifest";
 import { writeManagedFiles, type ManagedFileInspection } from "./managed-files";
 import { renderTargets } from "./render";
-import { sha256 } from "./util";
+import { sha256, UsageError } from "./util";
 
 const INDEX_REL = ".agents/adoption/legacy-index.json";
 const LEGACY_DIR_REL = ".agents/adoption/legacy";
@@ -1625,9 +1625,9 @@ export function recordAdoptionAudit(
   options: RecordAdoptionAuditOptions,
 ): RecordedAdoptionAudit {
   const repoRoot = repositoryRoot(repo);
-  if (options.verdict !== "pass" && options.verdict !== "fail") throw new Error("audit verdict must be pass or fail");
+  if (options.verdict !== "pass" && options.verdict !== "fail") throw new UsageError("audit verdict must be pass or fail");
   const reason = options.reason?.trim();
-  if (!reason) throw new Error("audit reason must not be empty");
+  if (!reason) throw new UsageError("audit reason must not be empty");
   const candidate = readCandidateBundle(repoRoot, candidateDir);
   const reportRequested = resolve(options.reportPath);
   const reportBytes = readRegularFile(reportRequested, "audit report");

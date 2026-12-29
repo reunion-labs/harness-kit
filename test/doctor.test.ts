@@ -361,7 +361,7 @@ test("doctor's AGENTS.md budget counts repository content and says the fixed tex
   assert.match(result.output, /largest sections \(words\): Invariants \(must hold\) \d+, .*this is advisory maintenance, not an upgrade step/);
 });
 
-test("doctor pairs a context-freshness ERR with the required review command", () => {
+test("doctor warns about a stale review with the review command, and pairs a missing review's ERR with the required one", () => {
   const repo = mkdtempSync(join(tmpdir(), "hk-doctor-next-"));
   write(repo, "src/api.ts", "export const route = '/v1';\n");
   write(
@@ -377,12 +377,31 @@ test("doctor pairs a context-freshness ERR with the required review command", ()
     "spec: ai-harness/v0\nidentity: { name: next, summary: doctor next action }\nmodules:\n  - name: workflow\n    role: r\n    entry: [src/api.ts]\n    upstream: [a, b]\n",
   );
   syncCmd(repo);
-  const result = capture(() => doctorCmd(repo));
-  assert.equal(result.code, 1);
-  assert.match(result.output, /ERR  module:workflow/);
-  assert.match(result.output, /\[REQUIRED \| AGENT\] Re-review 1 stale context item\(s\)/);
-  assert.match(result.output, /run: .*record-context-review --repo \. --module workflow --reason/);
-  assert.doesNotMatch(result.output, /nothing required now/);
+  // The module card changed after its review: advisory, doctor stays healthy.
+  const stale = capture(() => doctorCmd(repo));
+  assert.equal(stale.code, 0, stale.output);
+  assert.match(stale.output, /WARN module:workflow: .*\(advisory: the recorded review is out of date; this does not change the result\)/);
+  assert.doesNotMatch(stale.output, /ERR  module:workflow/);
+  assert.match(stale.output, /to clear: re-review, then `.*record-context-review --repo \. --module workflow --reason/);
+  assert.match(stale.output, /nothing required now/);
+  const details = capture(() => doctorCmd(repo, { details: true }));
+  assert.match(details.output, /\[RECOMMENDED \| AGENT\] Re-review 1 stale context item\(s\)/);
+  assert.match(details.output, /run: .*record-context-review --repo \. --module workflow --reason/);
+
+  // A declared authority that was never reviewed is still an ERR with a required step.
+  write(repo, ".agents/knowledge/rules.md", "# Rules\n");
+  write(
+    repo,
+    ".agents/manifest.yaml",
+    "spec: ai-harness/v0\nidentity: { name: next, summary: doctor next action }\nknowledge:\n  - path: knowledge/rules.md\n    authority: policy\nmodules:\n  - name: workflow\n    role: r\n    entry: [src/api.ts]\n    upstream: [a, b]\n",
+  );
+  syncCmd(repo);
+  const missing = capture(() => doctorCmd(repo));
+  assert.equal(missing.code, 1);
+  assert.match(missing.output, /ERR  knowledge:agents:knowledge\/rules\.md/);
+  assert.match(missing.output, /\[REQUIRED \| AGENT\] Re-review 1 stale context item\(s\), then record the review/);
+  assert.match(missing.output, /run: .*record-context-review --repo \. --path knowledge\/rules\.md --reason/);
+  assert.doesNotMatch(missing.output, /nothing required now/);
 });
 
 test("doctor points at hand-written Harness commands that upgrade cannot rewrite", () => {

@@ -100,9 +100,9 @@ harness-kit deliver --repo .      # 影响面检查 + verify + stamp
 - **没有**：降级为**当前工作区 git diff（相对 HEAD）**，对这些文件跑测
 - **干净工作区**：`no-change`（不假装验过历史 commit）
 - **复杂任务允许长跑**：`deliver` 不用 7 分钟总预算卡死测试
-- **继承的知识过期不算本任务的失败**：主干上有人改了被 `binds` 的文件（比如 bump 依赖改了 `package.json`）却没复核，这类过期在任务 base 上就已存在。只要本任务没碰该知识的输入（绑定源、知识文档本身、manifest 里的声明、`.harness-state.json` 里的复核记录），`deliver` 就把它列为继承项（文本输出的 `context freshness ... already stale on task base`，JSON 的 `inheritedContext`），照常 `accepted`，并在 MAINTENANCE / `nextActions` 里给出精确的 `record-context-review --path|--module ...` 刷新命令，留给维护者处理。独立运行的 `verify` 仍是严格门禁，适合放在 CI 里，在引入过期的那次提交就拦下。
+- **继承的知识过期不算本任务的失败**：主干上有人改了被 `binds` 的文件（比如 bump 依赖改了 `package.json`）却没复核，这类过期在任务 base 上就已存在。只要本任务没碰该知识的输入（绑定源、知识文档本身、manifest 里的声明、`.harness-state.json` 里的复核记录），`deliver` 就把它列为继承项（文本输出的 `context freshness ... already stale on task base`，JSON 的 `inheritedContext`），照常 `accepted`，并在 MAINTENANCE / `nextActions` 里给出精确的 `record-context-review --path|--module ...` 刷新命令，留给维护者处理。独立运行的 `verify` 不做这种归属：拦截类的问题（见下一条）在那里一律失败，复核过期在哪里都只是提示。
 - **task 记录可能来自更早的任务**：它会跨会话留在 Git admin dir。`deliver` 打印它由哪个会话或 `task-start` 写下（JSON `task`），记录超过 7 天或 base 不是 HEAD 的祖先时给出警告（`taskWarnings`）；开始新任务前先 `task-start`。
-- **知识过期给出可执行的下一步**：本任务让 context 过期时，`deliver` / `verify` 的 NEXT ACTIONS 是一条 required 的 `record-context-review --path ... --module ...` 命令，列出全部待复核项，不会再显示 `nothing required now`。
+- **复核过期只提示，不拦**：本任务改了某份知识或它绑定的源文件，原来的复核就过期了（`content-changed` / `sources-changed`）。`verify` 把它打成 WARN 并写明不影响结论，`deliver` 照常 `accepted`，`ci` 照常通过；NEXT ACTIONS 里给出一条 recommended 的 `record-context-review --path ... --module ...` 命令，列出全部待复核项，记录后提示消失。仍然会拦的是“复核不成立”的几类：声明了 `authority` 却从没复核过（`review-missing`）、绑定的源文件不存在（`source-missing`）、复核之后改了 `authority`（`authority-changed`），以及已复核的 knowledge 被去掉 `binds` / `authority`（`orphan-review`）；它们的 NEXT ACTIONS 仍是 required。
 - **未接入的仓库**：目录下没有 `.agents/manifest.yaml` 时，`deliver` 返回 `not-adopted`（退出码 3，JSON `status: "not-adopted"`、`adopted: false`），提示按仓库自身规范验收，不再给出“修完重跑”的误导。如果当前目录在某个 Harness target 之内，会提示到 target 根目录重跑；如果改动落在嵌套 target 里，会列出这些 target 的 deliver 命令。
 
 | deliver status | 退出码 | 含义 |
@@ -199,6 +199,8 @@ GitHub Actions 和 GitLab CI 的最小配置见 [`examples/ci/`](examples/ci/)�
 - **REQUIRED | HUMAN**：Harness 发现不属于自己的 Hook 或必须由宿主授权，只请你确认这一项具体变更。
 - **RECOMMENDED**：自动化覆盖可以继续改善，只在首次接入或专门维护 Harness 时处理，不扩大普通业务任务。
 - **INFORMATIONAL**：发布、真实网络、生产上传、后台服务等只在相关任务中验证，不是失败，也不需要平时逐条处理。
+
+所有带 `--json` 的命令，stdout 都只输出一个 JSON 文档（失败和命令抛错时也是），给人看的文本走 stderr。文档顶层带统一的 `result`：`outcome`（`passed` / `failed` / `not-adopted` / `usage-error` / `error`，同一种情况在所有命令里取值相同）、`exitCode`（进程退出码，各命令沿用原来的取值）、`command`、`version`、`ok`、`summary`。脚本要跨命令判断结果时看 `result.outcome`，不要比较退出码；完整定义和各命令退出码对照表见 `SPEC-v0.md` §7.1。
 
 默认文本只展开当前必须处理的动作；`--details` 展开全部声明，`--json` 提供 `gapDetails`、`gapSummary` 和 `nextActions` 给 Agent 稳定执行。`verify: OK` 表示声明的确定性门禁已通过；只有同时显示 `Harness readiness: READY`，才表示 Lifecycle Hook 等初始化收尾也已完成。
 

@@ -4,16 +4,22 @@
 
 ## cli — 命令定义（commander）、入口与命令面快照
 - Entry: `src/cli.ts`, `src/program.ts`
-- Owns (prod): `src/cli.ts`, `src/program.ts`, `src/cli-surface.ts`, `scripts/cli-interface-snapshot.mjs`
-- Tests: `test/cli.test.ts`, `test/cli-surface.test.ts`, `test/downstream-contract.test.ts`
+- Owns (prod): `src/cli.ts`, `src/program.ts`, `src/cli-surface.ts`, `src/command-result.ts`, `scripts/cli-interface-snapshot.mjs`
+- Tests: `test/cli.test.ts`, `test/cli-surface.test.ts`, `test/downstream-contract.test.ts`, `test/json-result.test.ts`
 - Checks: `test`, `typecheck`
 - Test touch: `required`
 - Must know: src/program.ts 的 buildProgram() 只构造 program；src/cli.ts 只解析并执行。测试和快照读定义时不会执行任何命令
 - Must know: cli-interface 快照（.agents/contracts/cli-interface.snapshot）由 src/cli-surface.ts 从定义生成：每个命令（含隐藏的 hook-event）80 列的帮助原文，加一段帮助里看不到的定义（必填、隐藏、原始默认值）
+- Must know: 带 --json 的命令用 run() 注册（不是 guard()）：src/command-result.ts 先截住命令的 stdout，再只输出一个 JSON 文档并加上统一的 result（schema ai-harness/result/v1）；命令没打印报告（抛错、只打印 ERR 就返回）时输出 ai-harness/error-report/v1
+- Must know: result.outcome 是全局表（passed / failed / not-adopted / usage-error / error），判定顺序和各命令退出码对照在 SPEC-v0.md §7.1；result.exitCode 就是进程退出码
 - Pitfall: 新命令记得用 guard() 包裹，统一错误退出码
 - Pitfall: 命令面改动（命令、参数、默认值、说明、隐藏与否）要用 accept-contract --id cli-interface 更新快照；没更新时 test/cli-surface.test.ts 和 verify 都会失败
 - Pitfall: 快照不含版本号也不依赖终端宽度；不要把 pkg.version 或 process.stdout.columns 带进帮助文本
 - Pitfall: ci 的用法错误退出码是 2（exitOverride），其他命令是 commander 默认的 1；下游靠这个区分“没判定”和“改动没过”
+- Pitfall: 统一的是 result.outcome，不是退出码：各命令的退出码一个都不能为了统一去改（未接入：verify 1、ci 2、deliver 3）
+- Pitfall: 新加带 --json 的命令必须走 run()，并补进 test/json-result.test.ts 的字段清单（测试会比对命令列表）；报告只能加字段，不能删、改名、改类型
+- Pitfall: 命令行本身写错（缺选择器、取值不合法）要抛 util 的 UsageError 才会被归为 usage-error；普通 Error 一律是 error
+- Pitfall: commander 自己报的用法错误在命令行带 --json 时也输出错误文档（onCommanderExit）；--help / --version 即使带 --json 也只打印文本
 
 ## manifest — manifest schema + 加载 + 校验
 - Entry: `src/manifest.ts`
@@ -93,7 +99,8 @@
 - Pitfall: 改动范围：task/--base 优先，否则降级 worktree vs HEAD；禁止默认 merge-base origin/main
 - Pitfall: deliver 路径 budgetMs=0（长跑允许）；mutating/background 仍 fail closed
 - Pitfall: stamp 只写 Git admin 私有状态，读取时必须 freshness 重算
-- Pitfall: 继承的 context 过期只在本任务没碰它的输入（binds/entry、知识文档、manifest 声明、state 复核记录）时降为 maintenance；独立 verify 仍严格
+- Pitfall: 继承的 context 问题只在本任务没碰它的输入（binds/entry、知识文档、manifest 声明、state 复核记录）时降为 maintenance；独立 verify 不做归属，拦截类问题在那里一律失败
+- Pitfall: 本任务造成的复核过期不让 deliver 变 needs-work：列在 staleContext，文本里单独一段并写明不影响结论，recommended 动作放在 RECOMMENDED 段（MAINTENANCE 段只放继承项）
 - Pitfall: 目录没有 manifest 时先找祖先和嵌套 target：祖先存在就要求到 target 根重跑，否则 not-adopted（exit 3），不写任何证据
 - Pitfall: stamp 按 target 读取（inspectDeliveryStamp / coveringStampEvidence 不能用 gitRoot），否则嵌套 target 读到外层 target 的戳
 - Pitfall: task 记录会跨会话留在 Git admin dir；deliver 必须报告它的来源，并在超过 7 天或 base 不是 HEAD 祖先时警告
@@ -109,6 +116,7 @@
 - Pitfall: 浅克隆要同时加深 base 和 HEAD 两侧：浅 HEAD 没有父提交，base 在本地也算不出 merge-base；逐步 --deepen 后再 --unshallow，仍不行报 shallow-history
 - Pitfall: ci 不读也不写本地 deliver 状态：run-checks 传 record:false，verify 传 recordManualEvidence:false；本地 waiver 在 CI 里不生效
 - Pitfall: 选中的检查在 CI 的干净检出上看不到改动（不带 base 的 git diff --check）时写进 warnings：不改结论，但要说清它没查任何东西
+- Pitfall: 这次改动造成的复核过期也只进 warnings（verify.context 里照旧列出），不改结论
 - Pitfall: 来自参数或环境变量的 base 只接受分支 / ref / commit 形状，拒绝以 - 开头、范围和 refspec；git 一律参数数组 + --end-of-options，fetch 设 GIT_TERMINAL_PROMPT=0
 - Pitfall: 单测要清掉宿主的 GITHUB_* / GITLAB_* / CI_* / HARNESS_KIT_BASE，否则在 CI 里跑测试会被宿主变量带偏
 - Pitfall: 启动时先查 git 版本（>= 2.24），太旧报 git-unsupported；rev-parse --verify --quiet / merge-base 只有 exit 1 且 stderr 为空才算“没有”，其他失败报 git-failed 并带 git 的 stderr，不能读成 no-merge-base
@@ -185,13 +193,18 @@
 ## context-freshness — 任意 repo 文档登记、authority 语义与 Agent review evidence
 - Entry: `src/state.ts`
 - Owns (prod): `src/state.ts`, `src/commands/record-context-review.ts`
-- Tests: `test/state.test.ts`, `test/context-review.test.ts`, `test/doctor.test.ts`, `test/verify.test.ts`
+- Tests: `test/state.test.ts`, `test/context-review.test.ts`, `test/stale-review.test.ts`, `test/doctor.test.ts`, `test/verify.test.ts`
 - Checks: `test`, `typecheck`
 - Test touch: `required`
+- Must know: 复核过期（content-changed / sources-changed）只提示：severity 是 advisory，verify 打 WARN 不计失败，deliver / ci 的结论不变，NEXT ACTIONS 还是 record-context-reviews，只是 priority 变成 recommended
+- Must know: 仍然拦的是复核不成立的几类：review-missing、source-missing、authority-changed、orphan-review；复核状态读不出来仍是错误
+- Pitfall: 不要让复核过期重新计入 verify 的 failures，也没有“恢复成拦截”的开关；要改这条先看 journal 2026-12-29 的决定
+- Pitfall: 过期提示必须看得见：文本里带 STALE_REVIEW_NOTE 和清除它的命令，--json 的 context 里照旧列出（code 不变）
 - Pitfall: root=repo 表示 path 从仓库根解析，不代表固定目录名，也不搬运业务文档
 - Pitfall: authority=derived/policy/review 都要求显式 Agent 复核；hash 只能证明之后没变，不能证明分析质量
 - Pitfall: 删除 binds、切换 authority 或绑定源缺失都必须让旧 review 失效，不能靠旧 hash 继续显示 current
 - Pitfall: inheritedContextKeys 拿不准就保持 task-scoped：base 没有 manifest、读 base 失败、声明或复核记录有任何差异都不算继承
+- Pitfall: 继承判定覆盖拦截类和复核过期两类：base 上就有的进 deliver 的 inheritedContext（维护项），本任务造成的过期进 staleContext（提示）
 - Pitfall: record-context-review 接受仓库相对写法并可重复多选；全部解析成功才一次写入，失败时列出可复核的条目
 
 ## core-gates — init/sync/doctor/verify/contract/enforcement 的通用基础

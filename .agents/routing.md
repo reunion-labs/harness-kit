@@ -5,11 +5,12 @@
 Find the change-type that matches your task and follow that row before editing.
 
 ## 加 / 改 CLI 命令
-- Read first: `src/program.ts`, `src/commands`, `test/cli-surface.test.ts`, `test/downstream-contract.test.ts`
+- Read first: `src/program.ts`, `src/command-result.ts`, `src/commands`, `test/cli-surface.test.ts`, `test/downstream-contract.test.ts`, `test/json-result.test.ts`
 - Entry points: `src/program.ts`
 - Do NOT assume: 用户可见输出走 util 的 ok/err/warn/info（ASCII，无 emoji）
 - Do NOT assume: 命令、参数、默认值、隐藏命令任何一处变了都是 cli-interface 契约变了：快照由 commander 定义生成，有意的改动用 accept-contract --id cli-interface 更新基线
 - Do NOT assume: 下游流水线按 lock 版本直接调 ci / plan-checks / --version：参数、退出码、--json 的 schema 和字段有契约测试，调用方式取自 examples/ci
+- Do NOT assume: 带 --json 的命令 stdout 只能有一个 JSON 文档并带统一的 result；旧字段和各命令的退出码只增不改（SPEC-v0.md §7.1）
 - Minimum verification: `test`, `typecheck`
 
 ## 改 manifest schema
@@ -59,6 +60,7 @@ Find the change-type that matches your task and follow that row before editing.
 - Entry points: `src/state.ts`
 - Do NOT assume: repo-root knowledge 路径不按 docs/knowledge/context 文件夹名写死
 - Do NOT assume: record-context-review 只记录 Agent 已完成分析的证据，不替代分析
+- Do NOT assume: 复核过期（content-changed / sources-changed）只提示，不影响 verify / deliver / ci；仍然拦的是 review-missing / source-missing / authority-changed / orphan-review
 - Minimum verification: `test`, `typecheck`
 
 ## 加 / 改测试

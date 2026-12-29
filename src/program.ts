@@ -1,4 +1,4 @@
-import { Command } from "commander";
+import { Command, type CommanderError } from "commander";
 import { resolve } from "node:path";
 import pkg from "../package.json";
 import { initCmd } from "./commands/init";
@@ -21,6 +21,7 @@ import { deliverCmd } from "./commands/deliver";
 import { CI_EXIT, ciCmd } from "./commands/ci";
 import { taskStartCmd, taskStatusCmd } from "./commands/task";
 import { ALL_AGENTS, type AgentTool } from "./commands/stop-hooks";
+import { jsonRequested, runJsonCommand, writeUsageErrorReport } from "./command-result";
 
 function guard(fn: () => void | number): void {
   try {
@@ -33,6 +34,31 @@ function guard(fn: () => void | number): void {
 }
 
 const repoOf = (o: { repo?: string }) => resolve(o.repo ?? process.cwd());
+
+/**
+ * guard() for a command that has `--json`. Without the flag it is guard().
+ * With it, stdout carries exactly one JSON document with the uniform `result`
+ * field, also when the command throws or returns early with text only; the
+ * exit code is the one the command has always used.
+ */
+function run(command: string, o: { repo?: string; json?: boolean }, fn: () => void | number): void {
+  if (!o.json) return guard(fn);
+  process.exitCode = runJsonCommand(command, repoOf(o), fn);
+}
+
+/**
+ * A command line commander rejects: commander writes its message to stderr and
+ * exits 1; `ci` exits 2, where 1 is reserved for a change that failed. When
+ * the command line asks for `--json`, stdout also gets an error report, so a
+ * caller that parses stdout is not left with nothing. Help and --version exit 0.
+ */
+function onCommanderExit(command: string, usageExitCode?: number): (error: CommanderError) => never {
+  return (error) => {
+    const exitCode = error.exitCode === 0 ? 0 : (usageExitCode ?? error.exitCode);
+    if (exitCode !== 0 && jsonRequested(process.argv.slice(2))) writeUsageErrorReport(command, exitCode, error.message);
+    process.exit(exitCode);
+  };
+}
 const collect = (value: string, previous: string[] | undefined): string[] => [...(previous ?? []), value];
 
 function agentList(value: string): AgentTool[] {
@@ -88,7 +114,7 @@ export function buildProgram(): Command {
     .option("-C, --repo <dir>", "target repo dir (default: current directory)")
     .option("--check", "read-only; exit 2 when an upgrade is available", false)
     .option("--json", "machine-readable single-report output", false)
-    .action((o) => guard(() => upgradeCmd(repoOf(o), { check: o.check, json: o.json })));
+    .action((o) => run("upgrade", o, () => upgradeCmd(repoOf(o), { check: o.check, json: o.json })));
 
   program
     .command("prepare-adoption")
@@ -96,7 +122,7 @@ export function buildProgram(): Command {
     .option("-C, --repo <dir>", "target repo dir (default: current directory)")
     .requiredOption("--out <dir>", "new or empty output directory outside the repository")
     .option("--json", "machine-readable output", false)
-    .action((o) => guard(() => prepareAdoptionCmd(repoOf(o), { output: o.out, json: o.json })));
+    .action((o) => run("prepare-adoption", o, () => prepareAdoptionCmd(repoOf(o), { output: o.out, json: o.json })));
 
   program
     .command("record-adoption-audit")
@@ -109,7 +135,7 @@ export function buildProgram(): Command {
     .option("--out <receipt>", "receipt path outside the repository (default: candidate bundle)")
     .option("--json", "machine-readable output", false)
     .action((o) =>
-      guard(() =>
+      run("record-adoption-audit", o, () =>
         recordAdoptionAuditCmd(repoOf(o), {
           candidate: o.candidate,
           verdict: o.verdict,
@@ -134,7 +160,7 @@ export function buildProgram(): Command {
     .option("-C, --repo <dir>", "target repo dir (default: current directory)")
     .option("--json", "machine-readable output", false)
     .option("--details", "show every declared verification boundary and maintenance action", false)
-    .action((o) => guard(() => verifyCmd(repoOf(o), { json: o.json, details: o.details })));
+    .action((o) => run("verify", o, () => verifyCmd(repoOf(o), { json: o.json, details: o.details })));
 
   program
     .command("plan-checks")
@@ -143,14 +169,14 @@ export function buildProgram(): Command {
     .option("--base <ref>", "diff base (default: working tree + untracked vs HEAD)", "HEAD")
     .option("--profile <checkset>", "use a validation.checksets entry instead of per-module checks")
     .option("--json", "machine-readable output", false)
-    .action((o) => guard(() => planChecksCmd(repoOf(o), { base: o.base, json: o.json, profile: o.profile })));
+    .action((o) => run("plan-checks", o, () => planChecksCmd(repoOf(o), { base: o.base, json: o.json, profile: o.profile })));
 
   program
     .command("task")
     .description("manage the worktree task base used by deliver (optional; SessionStart also sets it)")
     .option("-C, --repo <dir>", "target repo dir (default: current directory)")
     .option("--json", "machine-readable output", false)
-    .action((o) => guard(() => taskStatusCmd(repoOf(o), { json: o.json })));
+    .action((o) => run("task", o, () => taskStatusCmd(repoOf(o), { json: o.json })));
 
   program
     .command("task-start")
@@ -159,7 +185,7 @@ export function buildProgram(): Command {
     .option("--base <ref>", "override base (default: current HEAD)")
     .option("--note <text>", "optional task note")
     .option("--json", "machine-readable output", false)
-    .action((o) => guard(() => taskStartCmd(repoOf(o), { base: o.base, note: o.note, json: o.json })));
+    .action((o) => run("task-start", o, () => taskStartCmd(repoOf(o), { base: o.base, note: o.note, json: o.json })));
 
   program
     .command("deliver")
@@ -169,7 +195,7 @@ export function buildProgram(): Command {
     .option("--profile <checkset>", "use a validation.checksets entry instead of per-module checks")
     .option("--json", "machine-readable output", false)
     .action((o) =>
-      guard(() =>
+      run("deliver", o, () =>
         deliverCmd(repoOf(o), {
           base: o.base,
           profile: o.profile,
@@ -192,10 +218,8 @@ export function buildProgram(): Command {
       false,
     )
     .option("--json", "machine-readable single-report output", false)
-    // Exit 1 means "the change failed"; a malformed invocation is a configuration error.
-    .exitOverride((error) => process.exit(error.exitCode === 0 ? 0 : CI_EXIT.error))
     .action((o) =>
-      guard(() =>
+      run("ci", o, () =>
         ciCmd(repoOf(o), {
           base: o.base,
           fetch: o.fetch,
@@ -219,7 +243,7 @@ export function buildProgram(): Command {
     .option("--session <token>", "validation session token (normally supplied by an agent hook)")
     .option("--json", "machine-readable output", false)
     .action((o) =>
-      guard(() =>
+      run("run-checks", o, () =>
         runChecksCmd(repoOf(o), {
           base: o.base,
           json: o.json,
@@ -238,7 +262,7 @@ export function buildProgram(): Command {
     .option("-C, --repo <dir>", "target repo dir (default: current directory)")
     .option("--session <token>", "specific validation session token")
     .option("--json", "machine-readable output", false)
-    .action((o) => guard(() => evidenceCmd(repoOf(o), { session: o.session, json: o.json })));
+    .action((o) => run("evidence", o, () => evidenceCmd(repoOf(o), { session: o.session, json: o.json })));
 
   program
     .command("record-context-review")
@@ -250,7 +274,7 @@ export function buildProgram(): Command {
     .option("--session <token>", "Agent/session identifier to keep with the review evidence")
     .option("--json", "machine-readable output", false)
     .action((o) =>
-      guard(() =>
+      run("record-context-review", o, () =>
         recordContextReviewCmd(repoOf(o), {
           path: o.path,
           module: o.module,
@@ -320,6 +344,11 @@ export function buildProgram(): Command {
         return hookEventCmd(repoOf(o), { agent: agent as AgentTool, event });
       }),
     );
+
+  // Exit 1 of ci means "the change failed"; a malformed invocation is a configuration error.
+  const usageExitCodes: Record<string, number> = { ci: CI_EXIT.error };
+  program.exitOverride(onCommanderExit(program.name()));
+  for (const command of program.commands) command.exitOverride(onCommanderExit(command.name(), usageExitCodes[command.name()]));
 
   return program;
 }

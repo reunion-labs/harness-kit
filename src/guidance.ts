@@ -1,6 +1,6 @@
 import type { AgentHookStatus } from "./hook-status";
 import type { Manifest } from "./manifest";
-import type { ContextFreshnessIssue } from "./state";
+import { isStaleReview, type ContextFreshnessIssue } from "./state";
 
 export type VerificationGapClassification = "recommended" | "informational";
 
@@ -321,32 +321,48 @@ export function reviewClearsIssue(issue: Pick<ContextFreshnessIssue, "code">): b
   return issue.code !== "source-missing" && issue.code !== "orphan-review";
 }
 
+/** Said wherever a stale review is reported, so the warning is not read as a failure. */
+export const STALE_REVIEW_NOTE = "advisory: the recorded review is out of date; this does not change the result";
+
+/** The one command that records a fresh review of every listed context. */
+export function recordReviewCommand(issues: readonly Pick<ContextFreshnessIssue, "kind" | "target">[], cli: string): string {
+  return `${cli} record-context-review --repo . ${issues.map(contextReviewSelector).join(" ")} --reason "<what you re-checked>"`;
+}
+
+const HOW_TO_REVIEW =
+  "Re-read each knowledge document or module card against those sources, fix it in place if it is wrong, and only then record the review.";
+
 /**
- * Required follow-up for blocking context-freshness issues this change owns, so
- * a failing verify never ends with "nothing required now".
+ * The review action for `issues`: required for blocking ones, recommended for
+ * stale reviews. Same id, title and command either way; only the priority and
+ * what "done" means differ.
+ */
+function reviewAction(issues: readonly ContextFreshnessIssue[], cli: string, priority: HarnessActionPriority): HarnessNextAction {
+  const sources = [...new Set(issues.flatMap((issue) => issue.changedSources))].sort();
+  const what = `${issues.map((issue) => `${issue.key} (${issue.code})`).join(", ")}` + (sources.length ? `; changed sources: ${sources.join(", ")}` : "");
+  return {
+    id: "record-context-reviews",
+    priority,
+    owner: "agent",
+    when: "before-finish",
+    title: `Re-review ${issues.length} stale context item(s), then record the review`,
+    reason: priority === "required" ? `${what}. ${HOW_TO_REVIEW}` : `${what}. Advisory: verify, deliver and ci do not fail on a stale review. ${HOW_TO_REVIEW}`,
+    commands: [recordReviewCommand(issues, cli)],
+    completion: priority === "required" ? "verify reports no blocking context freshness issue." : "verify no longer reports these context items as stale.",
+  };
+}
+
+/**
+ * Follow-up for the context-freshness issues this change owns. Blocking ones
+ * get a required action, so a failing verify never ends with "nothing required
+ * now". A stale review (content-changed / sources-changed) gets the same
+ * action as recommended: it is reported, and never fails a gate.
  */
 export function contextFreshnessActions(issues: readonly ContextFreshnessIssue[], cli: string): HarnessNextAction[] {
   const blocking = issues.filter((issue) => issue.severity === "blocking" && !issue.inherited);
   const actions: HarnessNextAction[] = [];
   const reviewable = blocking.filter(reviewClearsIssue);
-  if (reviewable.length) {
-    const sources = [...new Set(reviewable.flatMap((issue) => issue.changedSources))].sort();
-    actions.push({
-      id: "record-context-reviews",
-      priority: "required",
-      owner: "agent",
-      when: "before-finish",
-      title: `Re-review ${reviewable.length} stale context item(s), then record the review`,
-      reason:
-        `${reviewable.map((issue) => `${issue.key} (${issue.code})`).join(", ")}` +
-        (sources.length ? `; changed sources: ${sources.join(", ")}` : "") +
-        ". Re-read each knowledge document or module card against those sources, fix it in place if it is wrong, and only then record the review.",
-      commands: [
-        `${cli} record-context-review --repo . ${reviewable.map(contextReviewSelector).join(" ")} --reason "<what you re-checked>"`,
-      ],
-      completion: "verify reports no blocking context freshness issue.",
-    });
-  }
+  if (reviewable.length) actions.push(reviewAction(reviewable, cli, "required"));
   const declaration = blocking.filter((issue) => !reviewClearsIssue(issue));
   if (declaration.length) {
     actions.push({
@@ -360,6 +376,8 @@ export function contextFreshnessActions(issues: readonly ContextFreshnessIssue[]
       completion: "binds/entry name existing files (or the retired review is removed deliberately) and verify passes.",
     });
   }
+  const stale = issues.filter((issue) => isStaleReview(issue) && !issue.inherited);
+  if (stale.length) actions.push(reviewAction(stale, cli, "recommended"));
   return actions;
 }
 

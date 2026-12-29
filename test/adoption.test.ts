@@ -18,6 +18,7 @@ import { prepareAdoptionCmd } from "../src/commands/prepare-adoption";
 import { syncCmd } from "../src/commands/sync";
 import { loadManifest } from "../src/manifest";
 import { recordContextReviews } from "../src/state";
+import { UsageError } from "../src/util";
 import { inspectManagedFiles } from "../src/managed-files";
 import { renderTargets } from "../src/render";
 
@@ -1037,6 +1038,39 @@ test("prepare-adoption names the landing steps that would make the receipt stale
   assert.equal(result.preconditions.length, 2, result.preconditions.join("\n"));
   assert.match(result.preconditions[0], /contract http has no accepted baseline; run accept-contract before preparing/);
   assert.match(result.preconditions[1], /knowledge:agents:knowledge\/api\.md: .*record the review before preparing/);
+
+  // A review that exists but went stale no longer blocks verify. It is still
+  // named: recording it after the audit changes landing evidence all the same.
+  recordContextReviews(repo, loadManifest(repo), { paths: ["knowledge/api.md"], reason: "fixture review" });
+  writeFileSync(join(repo, "api.txt"), "GET /v2\n");
+  chunks.length = 0;
+  (process.stdout as unknown as { write: (chunk: string) => boolean }).write = (chunk: string) => {
+    chunks.push(chunk);
+    return true;
+  };
+  try {
+    assert.equal(prepareAdoptionCmd(repo, { output: join(external, "candidate-stale"), json: true }), 0);
+  } finally {
+    (process.stdout as unknown as { write: typeof process.stdout.write }).write = original;
+  }
+  const stale = JSON.parse(chunks.join("")).preconditions;
+  assert.equal(stale.length, 2, stale.join("\n"));
+  assert.match(stale[1], /^knowledge:agents:knowledge\/api\.md: .*\(advisory\); if you are going to re-review it, record the review before preparing \(.*a later review makes the receipt stale\)$/);
+});
+
+test("an audit verdict or reason that cannot be used, and a missing output directory, are usage errors with their old messages", () => {
+  const repo = mkdtempSync(join(tmpdir(), "hk-adoption-usage-"));
+  const external = mkdtempSync(join(tmpdir(), "hk-adoption-usage-external-"));
+  const usage = (message: RegExp) => (error: unknown) => error instanceof UsageError && message.test((error as Error).message);
+  // Checked before the candidate is read, so no bundle is needed to get these wrong.
+  assert.throws(() => recordAdoptionAudit(repo, join(external, "candidate"), { verdict: "maybe" as "pass", reason: "r", reportPath: join(external, "audit.md") }), usage(/^audit verdict must be pass or fail$/));
+  assert.throws(() => recordAdoptionAudit(repo, join(external, "candidate"), { verdict: "pass", reason: "  ", reportPath: join(external, "audit.md") }), usage(/^audit reason must not be empty$/));
+  assert.throws(() => prepareAdoptionCmd(repo, { output: " " }), usage(/^candidate output directory is required$/));
+  // What goes wrong with the repository or the bundle stays an ordinary error.
+  assert.throws(
+    () => recordAdoptionAudit(repo, join(external, "candidate"), { verdict: "pass", reason: "r", reportPath: join(external, "audit.md") }),
+    (error: unknown) => error instanceof Error && !(error instanceof UsageError),
+  );
 });
 
 test("sync drops review records of contexts the manifest no longer declares, and keeps the rest", () => {

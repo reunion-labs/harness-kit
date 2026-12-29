@@ -64,11 +64,14 @@ test("the repository impact map records lock-pinned commands and task-scoped del
   assert.ok(render?.must_know?.some((note) => /harness\.lock\.json 钉住的 npx 调用/.test(note)));
 
   const delivery = manifest.modules?.find((item) => item.name === "delivery");
-  assert.ok(delivery?.pitfalls?.some((pitfall) => /继承的 context 过期.*独立 verify 仍严格/.test(pitfall)));
+  assert.ok(delivery?.pitfalls?.some((pitfall) => /继承的 context 问题.*独立 verify 不做归属/.test(pitfall)));
+  assert.ok(delivery?.pitfalls?.some((pitfall) => /本任务造成的复核过期不让 deliver 变 needs-work/.test(pitfall)));
   assert.ok(delivery?.pitfalls?.some((pitfall) => /not-adopted（exit 3）/.test(pitfall)));
 
   const freshness = manifest.modules?.find((item) => item.name === "context-freshness");
   assert.ok(freshness?.pitfalls?.some((pitfall) => /inheritedContextKeys 拿不准就保持 task-scoped/.test(pitfall)));
+  assert.ok(freshness?.must_know?.some((note) => /复核过期（content-changed \/ sources-changed）只提示/.test(note)));
+  assert.ok(freshness?.must_know?.some((note) => /review-missing、source-missing、authority-changed、orphan-review/.test(note)));
 });
 
 test("the repository impact map records lifecycle proof, landing evidence, and pinned onboarding decisions", () => {

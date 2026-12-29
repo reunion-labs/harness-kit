@@ -229,6 +229,19 @@ test("onboard and check-loop cover the 0.8.2 fixes", () => {
   assert.doesNotMatch(loop, /顶层的 `agent: manual` 只说明/);
 });
 
+test("onboard and check-loop say a stale review is advisory, and which review problems still block", () => {
+  const loop = captureStdout(checkLoopCmd).out;
+  assert.match(loop, /让原来的复核过期（`content-changed` \/ `sources-changed`）时：这只是提示，`deliver` 照常 `accepted`/);
+  assert.match(loop, /JSON `staleContext`/);
+  assert.match(loop, /它是 recommended/);
+  assert.match(loop, /仍然会让 `deliver` 停在 `needs-work` 的是“复核不成立”的几类/);
+  // What it said while a stale review still failed the gate.
+  assert.doesNotMatch(loop, /过期仍算本任务的，照常 `needs-work`/);
+  const { out } = captureStdout(onboardCmd);
+  assert.match(out, /复核过期（知识或绑定源在复核后变了）只是提示，这条命令是 recommended，不影响 verify \/ deliver \/ ci 的结论/);
+  assert.match(out, /从没复核过的 `authority`、缺失的绑定源、改过的 `authority` 仍然是 required/);
+});
+
 test("onboard and check-loop place the CI gate after the local loop", () => {
   const onboard = captureStdout(onboardCmd).out;
   // Onboarding leaves CI to the team, but says what a CI job runs when asked.

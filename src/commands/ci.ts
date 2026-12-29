@@ -2,8 +2,10 @@ import { CiConfigError, detectCiBase, NO_BASE_MESSAGE, prepareCiBase, type CiBas
 import { locateHarnessTargets } from "../delivery";
 import { capabilitiesWithoutDiffBase, diffCheckWithoutBaseMessage } from "../diff-check";
 import { GIT_REQUIRES, gitVersionProblem, gitVersionText } from "../git";
+import { STALE_REVIEW_NOTE } from "../guidance";
 import { loadManifest } from "../manifest";
 import type { Gap } from "../planner";
+import { isStaleReview } from "../state";
 import type { CheckEvidence } from "../validation-state";
 import { err, info, ok, warn } from "../util";
 import { captureStdout, parseRunReport, parseVerifyReport } from "./deliver";
@@ -59,7 +61,7 @@ export interface CiReport {
   runChecks: RunChecksReport | null;
   verifyPassed: boolean | null;
   verify: VerifyReport | null;
-  /** Problems with how the change was judged that do not change the verdict, e.g. a selected check that cannot see the change. */
+  /** Things to know that do not change the verdict: a selected check that cannot see the change, a context review the change left stale. */
   warnings: string[];
   errors: string[];
 }
@@ -230,6 +232,12 @@ function ciInternal(repo: string, opts: CiOpts): number {
   report.runChecks = runReport;
   report.verify = parseVerifyReport(verify.output);
   report.verifyPassed = verify.code === 0;
+  // A review this change left out of date is said, not judged.
+  for (const issue of report.verify?.context ?? []) {
+    if (!isStaleReview(issue) || issue.inherited) continue;
+    const changed = issue.changedSources.length ? ` -> ${issue.changedSources.join(", ")}` : "";
+    report.warnings.push(`context review is stale: ${issue.key}: ${issue.reason}${changed} (${STALE_REVIEW_NOTE})`);
+  }
   if (!runReport) {
     report.errorKind = "run-checks";
     report.errors.push(`run-checks did not return a report: ${run.output.trim().split("\n").slice(-3).join(" ")}`);
