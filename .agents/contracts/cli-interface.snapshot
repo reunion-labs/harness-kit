@@ -51,6 +51,11 @@ Commands:
                                    implement -> verify loop for an agent
   help [command]                   display help for command
 
+Definition:
+  arguments: (none)
+  options:
+    -V, --version
+
 ## init
 Usage: harness-kit init [options]
 
@@ -62,6 +67,56 @@ Options:
   --force           overwrite existing manifest (default: false)
   -h, --help        display help for command
 
+Definition:
+  arguments: (none)
+  options:
+    -C, --repo <dir>
+    --name <name>  [default: "my-project"]
+    --force  [default: false]
+
+## sync
+Usage: harness-kit sync [options]
+
+generate tool files (AGENTS.md, CLAUDE.md) from manifest
+
+Options:
+  -C, --repo <dir>   target repo dir (default: current directory)
+  --adopt-existing   apply only a content-bound, pass-attested legacy adoption
+                     (default: false)
+  --candidate <dir>  prepared adoption bundle outside the repository
+  --audit <receipt>  pass audit receipt bound to the candidate bundle
+  --create-entry     create the first AGENTS.md without an adoption audit (only
+                     when no agent guidance exists) (default: false)
+  -h, --help         display help for command
+
+Definition:
+  arguments: (none)
+  options:
+    -C, --repo <dir>
+    --adopt-existing  [default: false]
+    --candidate <dir>
+    --audit <receipt>
+    --create-entry  [default: false]
+
+## upgrade
+Usage: harness-kit upgrade [options]
+
+upgrade this repository to the running harness-kit version
+
+Options:
+  -C, --repo <dir>  target repo dir (default: current directory)
+  --check           read-only; exit 2 when an upgrade is available (default:
+                    false)
+  --json            machine-readable single-report output (default: false)
+  -h, --help        display help for command
+
+Definition:
+  arguments: (none)
+  options:
+    -C, --repo <dir>
+    --check  [default: false]
+    --json  [default: false]
+
 ## prepare-adoption
 Usage: harness-kit prepare-adoption [options]
 
@@ -72,6 +127,13 @@ Options:
   --out <dir>       new or empty output directory outside the repository
   --json            machine-readable output (default: false)
   -h, --help        display help for command
+
+Definition:
+  arguments: (none)
+  options:
+    -C, --repo <dir>
+    --out <dir>  [required]
+    --json  [default: false]
 
 ## record-adoption-audit
 Usage: harness-kit record-adoption-audit [options]
@@ -90,32 +152,16 @@ Options:
   --json                 machine-readable output (default: false)
   -h, --help             display help for command
 
-## sync
-Usage: harness-kit sync [options]
-
-generate tool files (AGENTS.md, CLAUDE.md) from manifest
-
-Options:
-  -C, --repo <dir>   target repo dir (default: current directory)
-  --adopt-existing   apply only a content-bound, pass-attested legacy adoption
-                     (default: false)
-  --candidate <dir>  prepared adoption bundle outside the repository
-  --audit <receipt>  pass audit receipt bound to the candidate bundle
-  --create-entry     create the first AGENTS.md without an adoption audit (only
-                     when no agent guidance exists) (default: false)
-  -h, --help         display help for command
-
-## upgrade
-Usage: harness-kit upgrade [options]
-
-upgrade this repository to the running harness-kit version
-
-Options:
-  -C, --repo <dir>  target repo dir (default: current directory)
-  --check           read-only; exit 2 when an upgrade is available (default:
-                    false)
-  --json            machine-readable single-report output (default: false)
-  -h, --help        display help for command
+Definition:
+  arguments: (none)
+  options:
+    -C, --repo <dir>
+    --candidate <dir>  [required]
+    --verdict <pass|fail>  [required]
+    --report <file>  [required]
+    --reason <text>  [required]
+    --out <receipt>
+    --json  [default: false]
 
 ## doctor
 Usage: harness-kit doctor [options]
@@ -127,6 +173,12 @@ Options:
   --details         show every declared verification boundary and maintenance
                     action (default: false)
   -h, --help        display help for command
+
+Definition:
+  arguments: (none)
+  options:
+    -C, --repo <dir>
+    --details  [default: false]
 
 ## verify
 Usage: harness-kit verify [options]
@@ -140,6 +192,36 @@ Options:
                     action (default: false)
   -h, --help        display help for command
 
+Definition:
+  arguments: (none)
+  options:
+    -C, --repo <dir>
+    --json  [default: false]
+    --details  [default: false]
+
+## plan-checks
+Usage: harness-kit plan-checks [options]
+
+compute which declared checks THIS change should run (impact-driven, executes
+nothing)
+
+Options:
+  -C, --repo <dir>      target repo dir (default: current directory)
+  --base <ref>          diff base (default: working tree + untracked vs HEAD)
+                        (default: "HEAD")
+  --profile <checkset>  use a validation.checksets entry instead of per-module
+                        checks
+  --json                machine-readable output (default: false)
+  -h, --help            display help for command
+
+Definition:
+  arguments: (none)
+  options:
+    -C, --repo <dir>
+    --base <ref>  [default: "HEAD"]
+    --profile <checkset>
+    --json  [default: false]
+
 ## task
 Usage: harness-kit task [options]
 
@@ -150,6 +232,12 @@ Options:
   -C, --repo <dir>  target repo dir (default: current directory)
   --json            machine-readable output (default: false)
   -h, --help        display help for command
+
+Definition:
+  arguments: (none)
+  options:
+    -C, --repo <dir>
+    --json  [default: false]
 
 ## task-start
 Usage: harness-kit task-start [options]
@@ -162,6 +250,14 @@ Options:
   --note <text>     optional task note
   --json            machine-readable output (default: false)
   -h, --help        display help for command
+
+Definition:
+  arguments: (none)
+  options:
+    -C, --repo <dir>
+    --base <ref>
+    --note <text>
+    --json  [default: false]
 
 ## deliver
 Usage: harness-kit deliver [options]
@@ -176,6 +272,14 @@ Options:
                         checks
   --json                machine-readable output (default: false)
   -h, --help            display help for command
+
+Definition:
+  arguments: (none)
+  options:
+    -C, --repo <dir>
+    --base <ref>
+    --profile <checkset>
+    --json  [default: false]
 
 ## ci
 Usage: harness-kit ci [options]
@@ -199,20 +303,16 @@ Options:
                               false)
   -h, --help                  display help for command
 
-## plan-checks
-Usage: harness-kit plan-checks [options]
-
-compute which declared checks THIS change should run (impact-driven, executes
-nothing)
-
-Options:
-  -C, --repo <dir>      target repo dir (default: current directory)
-  --base <ref>          diff base (default: working tree + untracked vs HEAD)
-                        (default: "HEAD")
-  --profile <checkset>  use a validation.checksets entry instead of per-module
-                        checks
-  --json                machine-readable output (default: false)
-  -h, --help            display help for command
+Definition:
+  arguments: (none)
+  options:
+    -C, --repo <dir>
+    --base <ref>
+    --remote <name>  [default: "origin"]
+    --no-fetch
+    --profile <checkset>
+    --isolate-check-git-config  [default: false]
+    --json  [default: false]
 
 ## run-checks
 Usage: harness-kit run-checks [options]
@@ -236,6 +336,18 @@ Options:
   --json                machine-readable output (default: false)
   -h, --help            display help for command
 
+Definition:
+  arguments: (none)
+  options:
+    -C, --repo <dir>
+    --base <ref>
+    --profile <checkset>
+    --waive <kind>
+    --where <scope>
+    --reason <text>
+    --session <token>
+    --json  [default: false]
+
 ## evidence
 Usage: harness-kit evidence [options]
 
@@ -247,6 +359,13 @@ Options:
   --session <token>  specific validation session token
   --json             machine-readable output (default: false)
   -h, --help         display help for command
+
+Definition:
+  arguments: (none)
+  options:
+    -C, --repo <dir>
+    --session <token>
+    --json  [default: false]
 
 ## record-context-review
 Usage: harness-kit record-context-review [options]
@@ -266,6 +385,16 @@ Options:
   --json                   machine-readable output (default: false)
   -h, --help               display help for command
 
+Definition:
+  arguments: (none)
+  options:
+    -C, --repo <dir>
+    --path <knowledge-path>  [custom parser]
+    --module <name>  [custom parser]
+    --reason <text>  [required]
+    --session <token>
+    --json  [default: false]
+
 ## accept-contract
 Usage: harness-kit accept-contract [options]
 
@@ -276,6 +405,12 @@ Options:
   -C, --repo <dir>  target repo dir (default: current directory)
   --id <id>         only this contract (default: all with a snapshot command)
   -h, --help        display help for command
+
+Definition:
+  arguments: (none)
+  options:
+    -C, --repo <dir>
+    --id <id>
 
 ## install-hooks
 Usage: harness-kit install-hooks [options]
@@ -298,6 +433,17 @@ Options:
                             Codex in linked worktrees (default: false)
   -h, --help                display help for command
 
+Definition:
+  arguments: (none)
+  options:
+    -C, --repo <dir>
+    --git
+    --stop
+    --agents <list>
+    --force  [default: false]
+    --allow-shared-git-hooks  [default: false]
+    --allow-user-dispatcher  [default: false]
+
 ## onboard
 Usage: harness-kit onboard [options]
 
@@ -307,6 +453,10 @@ version)
 Options:
   -h, --help  display help for command
 
+Definition:
+  arguments: (none)
+  options: (none)
+
 ## check-loop
 Usage: harness-kit check-loop [options]
 
@@ -314,3 +464,25 @@ print the harness-check-loop skill: the implement -> verify loop for an agent
 
 Options:
   -h, --help  display help for command
+
+Definition:
+  arguments: (none)
+  options: (none)
+
+## hook-event (hidden)
+Usage: harness-kit hook-event [options]
+
+internal lifecycle hook adapter
+
+Options:
+  -C, --repo <dir>  target repo dir
+  --agent <agent>   claude, cursor, or codex
+  --event <event>   session-start or stop
+  -h, --help        display help for command
+
+Definition:
+  arguments: (none)
+  options:
+    -C, --repo <dir>  [required]
+    --agent <agent>  [required]
+    --event <event>  [required]

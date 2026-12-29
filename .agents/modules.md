@@ -2,14 +2,18 @@
 
 # Module map
 
-## cli — 命令入口与分发（commander）
-- Entry: `src/cli.ts`
-- Owns (prod): `src/cli.ts`, `scripts/cli-interface-snapshot.mjs`
-- Tests: `test/cli.test.ts`
+## cli — 命令定义（commander）、入口与命令面快照
+- Entry: `src/cli.ts`, `src/program.ts`
+- Owns (prod): `src/cli.ts`, `src/program.ts`, `src/cli-surface.ts`, `scripts/cli-interface-snapshot.mjs`
+- Tests: `test/cli.test.ts`, `test/cli-surface.test.ts`, `test/downstream-contract.test.ts`
 - Checks: `test`, `typecheck`
 - Test touch: `required`
+- Must know: src/program.ts 的 buildProgram() 只构造 program；src/cli.ts 只解析并执行。测试和快照读定义时不会执行任何命令
+- Must know: cli-interface 快照（.agents/contracts/cli-interface.snapshot）由 src/cli-surface.ts 从定义生成：每个命令（含隐藏的 hook-event）80 列的帮助原文，加一段帮助里看不到的定义（必填、隐藏、原始默认值）
 - Pitfall: 新命令记得用 guard() 包裹，统一错误退出码
-- Pitfall: 公开命令或 flag 改动要更新完整 help snapshot，不能只看顶层 --help
+- Pitfall: 命令面改动（命令、参数、默认值、说明、隐藏与否）要用 accept-contract --id cli-interface 更新快照；没更新时 test/cli-surface.test.ts 和 verify 都会失败
+- Pitfall: 快照不含版本号也不依赖终端宽度；不要把 pkg.version 或 process.stdout.columns 带进帮助文本
+- Pitfall: ci 的用法错误退出码是 2（exitOverride），其他命令是 commander 默认的 1；下游靠这个区分“没判定”和“改动没过”
 
 ## manifest — manifest schema + 加载 + 校验
 - Entry: `src/manifest.ts`
@@ -65,9 +69,10 @@
 ## validation-runner — plan-checks / run-checks / evidence 与持久化验收状态
 - Entry: `src/commands/run-checks.ts`
 - Owns (prod): `src/commands/plan-checks.ts`, `src/commands/run-checks.ts`, `src/commands/evidence.ts`, `src/validation-state.ts`, `src/validation-plan.ts`, `src/validation-gates.ts`
-- Tests: `test/run-checks.test.ts`, `test/validation-state.test.ts`, `test/doctor.test.ts`, `test/verify.test.ts`
+- Tests: `test/run-checks.test.ts`, `test/validation-state.test.ts`, `test/doctor.test.ts`, `test/verify.test.ts`, `test/downstream-contract.test.ts`
 - Checks: `test`, `typecheck`
 - Test touch: `required`
+- Pitfall: plan-checks 的参数、退出码（0 算出了计划，有 gap 也是 0；1 算不出可信的计划或用法错误）和 --json 字段是下游契约，改之前先看 test/downstream-contract.test.ts
 - Pitfall: run-checks 只执行可终止、无副作用的 capability；unknown/background/mutating 都必须 fail closed
 - Pitfall: waiver 只允许覆盖类 gap，且仅对同一 change fingerprint + gap kind + scope 生效，理由不能为空
 - Pitfall: evidence 读取时必须重算代码与 validation-plan fingerprint；代码、policy/planner 变化或旧证据缺少计划绑定都必须 stale + 非零退出
@@ -96,7 +101,7 @@
 ## ci-gate — CI 合码门禁：从参数 / CI 环境变量确定 base，补齐算 merge-base 所需的历史，在同一 merge-base 上跑 run-checks + verify
 - Entry: `src/commands/ci.ts`
 - Owns (prod): `src/ci.ts`, `src/commands/ci.ts`
-- Tests: `test/ci.test.ts`
+- Tests: `test/ci.test.ts`, `test/downstream-contract.test.ts`
 - Checks: `test`, `typecheck`
 - Test touch: `required`
 - Pitfall: base 优先级：--base > HARNESS_KIT_BASE > GitLab MR（DIFF_BASE_SHA；merged_result / merge_train 先用目标分支）> GITHUB_BASE_REF > push / merge queue 的推送区间；都没有就 exit 2，绝不猜 HEAD~1
@@ -221,3 +226,5 @@
 - Tests: `test/**`
 - Checks: `test`, `typecheck`
 - Pitfall: package 声明 Node >=18，runtime 依赖不得偷偷抬高版本下限；发布包要用真实 Node 18 跑 CLI smoke
+- Pitfall: .github/workflows/ci.yml 是 PR 门禁：typecheck、test、build，再用刚构建的 CLI 跑本仓的 ci；它没法在本机跑，改完至少让 test/workflows.test.ts 通过，并把每条命令在本机跑一遍
+- Pitfall: 测试不依赖宿主的 git：test/git-sandbox.ts 在导入时把 HOME、XDG_CONFIG_HOME、git 全局 / 系统配置和模板目录换成测试自己的，并去掉其余 GIT_* 变量；test/git-sandbox.test.ts 在有敌意的宿主环境里重跑一组测试来证明

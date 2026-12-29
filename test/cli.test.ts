@@ -1,3 +1,4 @@
+import "./git-sandbox";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -30,8 +31,9 @@ test("ci is the public CI merge gate with explicit base controls", () => {
   // Exit 1 is reserved for a failed change; a malformed call is a configuration error.
   assert.equal(spawnSync(TSX, [CLI, "ci", "--unknown-flag"], { encoding: "utf8" }).status, 2);
   assert.equal(spawnSync(TSX, [CLI, "ci", "--base"], { encoding: "utf8" }).status, 2);
-  const snapshot = readFileSync(new URL("../scripts/cli-interface-snapshot.mjs", import.meta.url), "utf8");
-  assert.match(snapshot, /"ci",/, "the cli-interface contract covers ci");
+  // The contract's sections come from the commander definitions (test/cli-surface.test.ts), not from a list.
+  const snapshot = readFileSync(new URL("../.agents/contracts/cli-interface.snapshot", import.meta.url), "utf8");
+  assert.match(snapshot, /^## ci\nUsage: harness-kit ci \[options\]$/m, "the cli-interface contract covers ci");
 });
 
 test("deliver and task-start are public finish-gate commands", () => {

@@ -5,10 +5,12 @@
 Find the change-type that matches your task and follow that row before editing.
 
 ## 加 / 改 CLI 命令
-- Read first: `src/cli.ts`, `src/commands`
-- Entry points: `src/cli.ts`
+- Read first: `src/program.ts`, `src/commands`, `test/cli-surface.test.ts`, `test/downstream-contract.test.ts`
+- Entry points: `src/program.ts`
 - Do NOT assume: 用户可见输出走 util 的 ok/err/warn/info（ASCII，无 emoji）
-- Minimum verification: `typecheck`
+- Do NOT assume: 命令、参数、默认值、隐藏命令任何一处变了都是 cli-interface 契约变了：快照由 commander 定义生成，有意的改动用 accept-contract --id cli-interface 更新基线
+- Do NOT assume: 下游流水线按 lock 版本直接调 ci / plan-checks / --version：参数、退出码、--json 的 schema 和字段有契约测试，调用方式取自 examples/ci
+- Minimum verification: `test`, `typecheck`
 
 ## 改 manifest schema
 - Read first: `src/manifest.ts`, `SPEC-v0.md`
@@ -49,6 +51,7 @@ Find the change-type that matches your task and follow that row before editing.
 - Entry points: `src/commands/ci.ts`
 - Do NOT assume: ci 的结果只在 CI job 里：不读也不写 deliver 戳、task 记录、waiver 和证据
 - Do NOT assume: 取不到 base、浅克隆加深失败都是配置 / 环境错误（exit 2），不是“没有改动”，也不能退回 HEAD~1
+- Do NOT assume: examples/ci 里的调用方式和 README 里写的参数是下游契约的来源：改了它们，test/downstream-contract.test.ts 里的清单要一起改
 - Minimum verification: `test`, `typecheck`
 
 ## 改知识新鲜度 / Agent 复核
@@ -62,11 +65,14 @@ Find the change-type that matches your task and follow that row before editing.
 - Read first: `test`, `src`
 - Entry points: `test`
 - Do NOT assume: 单测用 node:test + tsx，勿引入 jest/vitest（反仪式、少依赖）
+- Do NOT assume: 每个测试文件第一条 import 是 "./git-sandbox"：git 调用和测试启动的子进程都用测试自己的 HOME、git 配置和模板目录，不读宿主的
+- Do NOT assume: 不从 process.env 继承、自己从零拼环境的子进程，要用 gitSandboxEnv() 把沙箱带上
 - Minimum verification: `test`, `typecheck`
 
-## 发版 / 改发布流程
-- Read first: `.github/workflows/publish.yml`, `.agents/knowledge/journal/2026-11-24-tag-triggered-npm-publish.md`, `package.json`
-- Entry points: `.github/workflows/publish.yml`
+## 发版 / 改发布流程 / 改 PR 流水线
+- Read first: `.github/workflows/publish.yml`, `.github/workflows/ci.yml`, `.agents/knowledge/journal/2026-11-24-tag-triggered-npm-publish.md`, `package.json`
+- Entry points: `.github/workflows/publish.yml`, `.github/workflows/ci.yml`
+- Do NOT assume: ci.yml 在 PR 和推 main 时跑，只读、不用密钥；Node 矩阵跟着 package.json 的 engines 下限和 publish.yml 的发布版本走（test/workflows.test.ts 会比对）
 - Do NOT assume: 合入 main 不会发包；只有推送 v<version> tag 才触发发布，且 tag 必须等于 package.json version
 - Do NOT assume: 发版是人的决定：除非用户明确要求，Agent 不推 tag、不跑 npm publish
 - Do NOT assume: npm Trusted Publisher 绑定 reunion-labs/harness-kit + publish.yml；改工作流文件名或迁仓必须先改 npm 包设置

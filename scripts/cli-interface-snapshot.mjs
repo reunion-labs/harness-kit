@@ -1,35 +1,13 @@
-import { spawnSync } from "node:child_process";
+// Prints the snapshot of the `cli-interface` contract (.agents/manifest.yaml):
+// the whole command surface, read from the commander definitions in
+// src/program.ts and rendered by src/cli-surface.ts. Nothing is listed by hand
+// here, so a new command, option or hidden command is covered as soon as it is
+// defined. `verify` compares this output with
+// .agents/contracts/cli-interface.snapshot; `accept-contract --id cli-interface`
+// records it after an intended change.
+import { register } from "tsx/esm/api";
 
-const commands = [
-  null,
-  "init",
-  "prepare-adoption",
-  "record-adoption-audit",
-  "sync",
-  "upgrade",
-  "doctor",
-  "verify",
-  "task",
-  "task-start",
-  "deliver",
-  "ci",
-  "plan-checks",
-  "run-checks",
-  "evidence",
-  "record-context-review",
-  "accept-contract",
-  "install-hooks",
-  "onboard",
-  "check-loop",
-];
-
-for (const [index, command] of commands.entries()) {
-  const args = ["--import", "tsx", "src/cli.ts", ...(command ? [command] : []), "--help"];
-  const result = spawnSync(process.execPath, args, { encoding: "utf8" });
-  if (result.status !== 0) {
-    process.stderr.write(result.stderr || `failed to render ${command ?? "root"} help\n`);
-    process.exit(result.status ?? 1);
-  }
-  const stableHelp = result.stdout.trimEnd();
-  process.stdout.write(`## ${command ?? "root"}\n${stableHelp}${index === commands.length - 1 ? "\n" : "\n\n"}`);
-}
+register();
+const { buildProgram } = await import("../src/program.ts");
+const { renderCliSurface } = await import("../src/cli-surface.ts");
+process.stdout.write(renderCliSurface(buildProgram()));

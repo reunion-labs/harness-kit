@@ -306,6 +306,12 @@ pnpm build              # esbuild → dist/harness-kit.cjs
 pnpm exec tsx src/cli.ts verify --repo .   # 自托管验证
 ```
 
+Pull request 和推到 `main` 时，`.github/workflows/ci.yml` 在 Node.js 18 和 24 上跑 typecheck、test、build，再用刚构建出的 CLI 对这次改动跑本仓的 `ci`。
+
+- 测试不读本机的 git 设置：每个测试文件先导入 `test/git-sandbox.ts`，测试里的 git 调用和它启动的子进程都使用测试自己的 `HOME`、git 配置和模板目录。
+- 命令、参数、默认值有变化时，`test/cli-surface.test.ts` 会失败，并给出更新 `cli-interface` 快照的命令。
+- 下游流水线直接调用的 `ci`、`plan-checks`、`--version`，其参数、退出码和 `--json` 字段由 `test/downstream-contract.test.ts` 固定；调用方式取自 `examples/ci/`。
+
 ## 文档
 
 - [`SPEC-v0.md`](SPEC-v0.md) — manifest schema + 生成/校验契约

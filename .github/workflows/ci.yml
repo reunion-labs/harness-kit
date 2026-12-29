@@ -1,0 +1,58 @@
+# Gate for pull requests and pushes to main: typecheck, tests, build, then the
+# CLI that was just built judges this change with the repository's own `ci`
+# command. Read-only and without secrets; publishing stays in publish.yml,
+# which only a v* tag starts.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  # A new run for the same pull request replaces the one still running.
+  # Pushes to main are grouped by commit, so each of them runs to the end.
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  gate:
+    name: Node ${{ matrix.node }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 18: the oldest Node.js package.json allows (engines.node).
+        # 24: the Node.js publish.yml tests and publishes with.
+        node: [18, 24]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Full history: `ci` judges the change against its merge-base with
+          # the base branch (pull request) or the pushed range (push to main).
+          fetch-depth: 0
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm build
+
+      # The repository's own merge gate, run by the build of this very change:
+      # run-checks on what the change touches, then verify (invariants,
+      # contracts, generated-file drift, context freshness). The base comes
+      # from GITHUB_BASE_REF or the push event; exit 1 is a failed change,
+      # exit 2 a change that could not be judged.
+      - name: Merge gate, run by the CLI built from this change
+        run: node dist/harness-kit.cjs ci
