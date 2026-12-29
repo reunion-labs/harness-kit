@@ -9,7 +9,13 @@ import {
   type HarnessTargetLookup,
   type TaskRecord,
 } from "../delivery";
-import { contextFreshnessActions, contextReviewSelector, reviewClearsIssue, type HarnessNextAction } from "../guidance";
+import {
+  ACCEPT_CONTRACT_ACTION_ID,
+  contextFreshnessActions,
+  contextReviewSelector,
+  reviewClearsIssue,
+  type HarnessNextAction,
+} from "../guidance";
 import { repoHarnessInvocation } from "../harness-cli";
 import type { ContextFreshnessIssue } from "../state";
 import { err, info, ok, warn } from "../util";
@@ -92,7 +98,13 @@ function shellArg(value: string): string {
   return /^[A-Za-z0-9_./@:+=,-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
-function nextActions(status: DeliverStatus, report: RunChecksReport | null, cli: string, context: ContextFreshnessIssue[]): string[] {
+function nextActions(
+  status: DeliverStatus,
+  report: RunChecksReport | null,
+  cli: string,
+  context: ContextFreshnessIssue[],
+  contractDrift: HarnessNextAction[],
+): string[] {
   if (status === "accepted" || status === "no-change") return [];
   const next: string[] = [];
   const stale = context.filter((issue) => issue.severity === "blocking" && !issue.inherited);
@@ -113,6 +125,9 @@ function nextActions(status: DeliverStatus, report: RunChecksReport | null, cli:
       next.push(`resolve skipped check ${skipped.id}: ${skipped.reason}`);
     }
   }
+  // A contract that left its baseline fails every re-run until it is accepted or undone.
+  for (const action of contractDrift)
+    for (const command of action.commands) next.push(`if this contract change is intended, accept it: ${command} (otherwise restore the interface)`);
   next.push(`re-run: ${cli} deliver --repo .`);
   return next;
 }
@@ -387,7 +402,9 @@ export function deliverCmd(repo: string, opts: DeliverOpts = {}): number {
   else if (runOk && verifyPassed && stable) status = "accepted";
   else status = "needs-work";
 
+  const contractDrift = (verifyReport?.nextActions ?? []).filter((action) => action.id === ACCEPT_CONTRACT_ACTION_ID);
   const actions = [
+    ...contractDrift,
     ...contextFreshnessActions((verifyReport?.context ?? []).filter((issue) => !issue.inherited), cli),
     ...inheritedContextActions(inheritedContext, scope.base, cli),
   ];
@@ -420,7 +437,7 @@ export function deliverCmd(repo: string, opts: DeliverOpts = {}): number {
     stamp,
     inheritedContext,
     errors,
-    next: nextActions(status, runReport, cli, verifyReport?.context ?? []),
+    next: nextActions(status, runReport, cli, verifyReport?.context ?? [], contractDrift),
     nextActions: actions,
     ...(scope.task ? { task: scope.task } : {}),
     ...(scope.kind === "task" ? { taskWarnings: taskRecordWarnings(repo, scope, cli) } : {}),

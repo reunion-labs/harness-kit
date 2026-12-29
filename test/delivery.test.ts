@@ -542,3 +542,50 @@ test("movedStampEvidence never turns a failed or outdated delivery into an accep
   write(replanned, "src/unowned.ts", "export const unowned = 1;\n");
   assert.equal(movedStampEvidence(replanned, resolveChangeScope(replanned)), null);
 });
+
+test("deliver on a changed contract names accept-contract, and following its NEXT reaches ACCEPTED", () => {
+  const repo = fixture(
+    `contracts:
+  - id: http-api
+    kind: api
+    desc: routes this service answers
+    breaking_needs: minor
+    snapshot: cat src/routes.txt
+`,
+    (dir) => {
+      write(dir, ".agents/harness.lock.json", LOCK("1.2.3"));
+      write(dir, "src/routes.txt", "GET /v1/users\n");
+    },
+  );
+  assert.equal(spawnSync(TSX, [CLI, "accept-contract", "--repo", repo], { encoding: "utf8" }).status, 0);
+  commit(repo, "accept the interface baseline");
+
+  write(repo, "src/routes.txt", "GET /v1/users\nGET /v1/orders\n");
+  write(repo, "test/core.test.ts", "// covers orders\n");
+  const first = captureJson(() => deliverCmd(repo, { json: true }));
+  assert.equal(first.code, 1);
+  assert.equal(first.json.status, "needs-work");
+  assert.ok(first.json.errors.some((message: string) => /http-api: contract drifted from baseline \(breaking -> minor\)/.test(message)), first.json.errors.join("\n"));
+  const accept = "npx -y @erzhe/harness-kit@1.2.3 accept-contract --repo . --id http-api";
+  // The step is in NEXT before the re-run, with the exact command.
+  const next: string[] = first.json.next;
+  const acceptStep = next.findIndex((step) => step.includes(accept));
+  assert.ok(acceptStep >= 0, next.join("\n"));
+  assert.ok(acceptStep < next.findIndex((step) => step.startsWith("re-run:")), next.join("\n"));
+  assert.match(next[acceptStep]!, /^if this contract change is intended, accept it: /);
+  assert.match(next[acceptStep]!, /otherwise restore the interface/);
+  const action = first.json.nextActions.find((item: any) => item.id === "accept-contract-changes");
+  assert.equal(action.priority, "required");
+  assert.deepEqual(action.commands, [accept]);
+  const text = spawnSync(TSX, [CLI, "deliver", "--repo", repo], { cwd: repo, encoding: "utf8" }).stdout;
+  assert.match(text, /NEXT\n(?: {2}- .*\n)* {2}- if this contract change is intended, accept it: npx -y @erzhe\/harness-kit@1\.2\.3 accept-contract --repo \. --id http-api/);
+
+  // Re-running alone keeps failing; the named command, then the re-run, is accepted.
+  assert.equal(captureJson(() => deliverCmd(repo, { json: true })).json.status, "needs-work");
+  const accepted = spawnSync(TSX, [CLI, ...accept.split(" ").slice(3)], { cwd: repo, encoding: "utf8" });
+  assert.equal(accepted.status, 0, accepted.stdout + accepted.stderr);
+  const second = captureJson(() => deliverCmd(repo, { json: true }));
+  assert.equal(second.code, 0, JSON.stringify(second.json));
+  assert.equal(second.json.status, "accepted");
+  assert.deepEqual(second.json.next, []);
+});

@@ -193,6 +193,54 @@ test("a directory at a contract snapshot path becomes one structured verify fail
   assert.equal(result.stdout.trim().split("\n").length, 1);
 });
 
+test("a contract that left its baseline gets the accept-contract command as its required step, not a re-run", () => {
+  const repo = mkdtempSync(join(tmpdir(), "hk-verify-contract-drift-"));
+  write(
+    repo,
+    ".agents/manifest.yaml",
+    JSON.stringify({
+      spec: "ai-harness/v0",
+      identity: { name: "contract-drift", summary: "contract drift fixture" },
+      contracts: [
+        { id: "http-api", kind: "api", desc: "HTTP API", breaking_needs: "minor", snapshot: "cat api.txt" },
+        { id: "events", kind: "schema", desc: "event schema", snapshot: "cat events.txt" },
+        { id: "stable", kind: "api", desc: "untouched", snapshot: "printf stable" },
+      ],
+    }),
+  );
+  write(repo, "api.txt", "GET /v1/users\n");
+  write(repo, "events.txt", "user.created\n");
+  syncCmd(repo, { createEntry: true });
+  assert.equal(spawnSync(TSX, [CLI, "accept-contract", "--repo", repo], { encoding: "utf8" }).status, 0);
+  assert.equal(runVerify(repo).status, 0);
+
+  write(repo, "api.txt", "GET /v2/users\n");
+  write(repo, "events.txt", "user.created\nuser.deleted\n");
+  const drifted = runVerify(repo);
+  assert.equal(drifted.status, 1);
+  const required = drifted.body.nextActions.filter((action: any) => action.priority === "required");
+  assert.deepEqual(required.map((action: any) => action.id), ["accept-contract-changes"], "no bare re-run of verify beside it");
+  assert.equal(required[0].owner, "agent");
+  assert.deepEqual(required[0].commands, [
+    "npx -y @erzhe/harness-kit@latest accept-contract --repo . --id http-api",
+    "npx -y @erzhe/harness-kit@latest accept-contract --repo . --id events",
+  ]);
+  assert.match(required[0].reason, /http-api \(breaking -> minor\), events/);
+  assert.match(required[0].reason, /Re-running does not clear this/);
+  assert.match(required[0].reason, /restore the interface/);
+  const text = runVerifyText(repo).stdout;
+  assert.match(text, /\[REQUIRED \| AGENT\] Accept or undo the change to 2 registered contract\(s\): http-api, events/);
+  assert.match(text, /run: npx -y @erzhe\/harness-kit@latest accept-contract --repo \. --id http-api/);
+  assert.doesNotMatch(text, /run: \S.* verify --repo \./);
+
+  // Following it clears the failure.
+  for (const command of required[0].commands as string[])
+    assert.equal(spawnSync(TSX, [CLI, ...command.split(" ").slice(3).map((word) => (word === "." ? repo : word))], { encoding: "utf8" }).status, 0, command);
+  const accepted = runVerify(repo);
+  assert.equal(accepted.status, 0, accepted.stdout);
+  assert.ok(!accepted.body.nextActions.some((action: any) => action.id === "accept-contract-changes"));
+});
+
 test("corrupt context state fails inside verify JSON instead of breaking the output protocol", () => {
   const repo = mkdtempSync(join(tmpdir(), "hk-verify-state-"));
   write(repo, "src/api.ts", "export const route = '/v1';\n");
