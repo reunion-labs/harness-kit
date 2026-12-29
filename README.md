@@ -103,6 +103,8 @@ harness-kit deliver --repo .      # 影响面检查 + verify + stamp
 - **继承的知识过期不算本任务的失败**：主干上有人改了被 `binds` 的文件（比如 bump 依赖改了 `package.json`）却没复核，这类过期在任务 base 上就已存在。只要本任务没碰该知识的输入（绑定源、知识文档本身、manifest 里的声明、`.harness-state.json` 里的复核记录），`deliver` 就把它列为继承项（文本输出的 `context freshness ... already stale on task base`，JSON 的 `inheritedContext`），照常 `accepted`，并在 MAINTENANCE / `nextActions` 里给出精确的 `record-context-review --path|--module ...` 刷新命令，留给维护者处理（继承项是文档已被删掉时，给的是恢复文档或去掉登记，归属只看文档路径有没有被本任务动过）。独立运行的 `verify` 不做这种归属：拦截类的问题（见下一条）在那里一律失败，复核过期在哪里都只是提示。
 - **task 记录可能来自更早的任务**：它会跨会话留在 Git admin dir。`deliver` 打印它由哪个会话或 `task-start` 写下（JSON `task`），记录超过 7 天或 base 不是 HEAD 的祖先时给出警告（`taskWarnings`）；开始新任务前先 `task-start`。
 - **复核过期只提示，不拦**：本任务改了某份知识或它绑定的源文件，原来的复核就过期了（`content-changed` / `sources-changed`）。`verify` 把它打成 WARN 并写明不影响结论，`deliver` 照常 `accepted`，`ci` 照常通过；NEXT ACTIONS 里给出一条 recommended 的 `record-context-review --path ... --module ...` 命令，列出全部待复核项，记录后提示消失。仍然会拦的是“复核不成立”的几类：声明了 `authority` 却从没复核过（`review-missing`）、绑定的源文件不存在（`source-missing`）、已复核的知识文档本身被删掉了（`target-missing`）、复核之后改了 `authority`（`authority-changed`），以及已复核的 knowledge 被去掉 `binds` / `authority`（`orphan-review`）；它们的 NEXT ACTIONS 仍是 required。文档被删掉时的下一步是恢复文档，或从 manifest 里去掉这条登记，不是记录复核。
+- **不归任何模块的代码改动，也要有测试结果（0.10.1 起）**：`git diff --check` 只看空白字符。改动不属于任何 `modules[].owns/tests`、又不只是文档或仓库元数据（`*.md`、`LICENSE`、`.gitignore` 这类），而选出的检查只有空白检查时，`deliver` 会再跑 `capabilities.test`（输出里 reason 是 `untested`），测试失败就是 `needs-work`。仓库没有可自动运行的 `test` 时，改动里有代码就不会说 ACCEPTED，而是给出 blocking 的 `no-behavior-check`，写明该在 manifest 里声明什么；只改纯文本、数据或配置（`*.txt`、`*.json`、`*.yaml`、`.prettierrc` 这类）照常 ACCEPTED，输出里多一行 WARN，写明只做了空白检查、没有跑过任何测试。认不出是什么的文件（`Makefile`、没有扩展名的脚本）按代码算。刚接入、还没写 `modules[]` 的仓库和 `no_match: [diff_check]` 的老 manifest 都按这条判，manifest 不用改；模块已经声明了 checks 的改动、只改文档的改动，结果和以前一样。
+- **改了登记的对外接口，下一步是一条 accept-contract 命令**：契约快照漂移时重跑不会变绿。`deliver` / `verify` 的 NEXT 直接给出 `accept-contract --repo . --id <id>`（确认是有意变更就执行它，不是就恢复接口），执行后再跑 `deliver`。
 - **未接入的仓库**：目录下没有 `.agents/manifest.yaml` 时，`deliver` 返回 `not-adopted`（退出码 3，JSON `status: "not-adopted"`、`adopted: false`），提示按仓库自身规范验收，不再给出“修完重跑”的误导。如果当前目录在某个 Harness target 之内，会提示到 target 根目录重跑；如果改动落在嵌套 target 里，会列出这些 target 的 deliver 命令。
 
 | deliver status | 退出码 | 含义 |
@@ -168,7 +170,7 @@ GitHub Actions 和 GitLab CI 的最小配置见 [`examples/ci/`](examples/ci/)�
 | 命令 | 作用 |
 | --- | --- |
 | `harness-kit onboard` | 打印 onboard skill 给 Agent（配合 npx 零安装；打印的流程钉住打印它的版本） |
-| `harness-kit init` | 铺 `.agents/` 骨架 + 起步 manifest：按 `go.mod` / `Cargo.toml` / `package.json`（lockfile + 真实 scripts）推断命令，默认带 `diff_check` 与 `validation.defaults.no_match`，不套 JS 模板 |
+| `harness-kit init` | 铺 `.agents/` 骨架 + 起步 manifest：按 `go.mod` / `Cargo.toml` / `package.json`（lockfile + 真实 scripts）推断命令，默认带 `diff_check` 与 `validation.defaults.no_match`，不套 JS 模板；没检测到测试命令时提示声明 `capabilities.test` |
 | `harness-kit sync` | manifest → 事务生成 AGENTS.md / CLAUDE.md / reference / routing / modules；不刷新知识复核。**不创建首个 `AGENTS.md`**：已有仓库走下面的盲审接管；仓内没有任何 agent 指引的新仓库用 `sync --create-entry` 显式确认 |
 | `harness-kit upgrade [--check] [--json]` | 把仓库原地升级到当前运行 CLI 版本；确定性迁移 + 生成物刷新 + doctor/verify，不访问 registry/CI/代码托管；已安装的项目级 Hook 在同一事务里原位刷新，不新装不卸载 |
 | `harness-kit task-start` | 记录本 worktree 任务 base（可选；SessionStart 也会写） |

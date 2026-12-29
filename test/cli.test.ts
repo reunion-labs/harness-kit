@@ -234,14 +234,23 @@ test("init starts a Go repository from Go commands, not the JS template", () => 
   assert.match(manifest, /^invariants: \[\]$/m);
   assert.match(manifest, /no_match: \[diff_check\]/);
 
-  // A fresh starter is deliverable: a change outside every module still selects a real check.
+  assert.match(manifest, /harness-kit also runs capabilities\.test\.\n\s+# Replace this with real modules/);
+
+  // A fresh starter is deliverable: a document outside every module is judged by the whitespace check.
   execFileSync("git", ["add", "."], { cwd: repo });
   execFileSync("git", ["-c", "user.name=Harness Test", "-c", "user.email=harness@example.test", "commit", "-qm", "init"], { cwd: repo });
-  writeFileSync(join(repo, "main.go"), "package main\n\nfunc main() { println(1) }\n");
+  writeFileSync(join(repo, "README.md"), "# svc\n");
+  execFileSync("git", ["add", "-N", "README.md"], { cwd: repo });
   const checks = spawnSync(TSX, [CLI, "run-checks", "--repo", repo, "--base", "HEAD", "--json"], { encoding: "utf8" });
   const report = JSON.parse(checks.stdout);
   assert.deepEqual(report.passed, ["diff_check"], checks.stdout);
-  assert.ok(!report.gaps.some((gap: { kind: string }) => gap.kind === "no-checks-selected"));
+  assert.ok(!report.gaps.some((gap: { severity: string }) => gap.severity === "blocking"), checks.stdout);
+
+  // Code outside every module is not: the starter's own test command judges it (planned here, Go itself is not needed).
+  writeFileSync(join(repo, "main.go"), "package main\n\nfunc main() { println(1) }\n");
+  const plan = JSON.parse(spawnSync(TSX, [CLI, "plan-checks", "--repo", repo, "--base", "HEAD", "--json"], { encoding: "utf8" }).stdout);
+  assert.deepEqual(plan.checks, [{ id: "diff_check", reason: "no_match" }, { id: "test", reason: "untested" }]);
+  assert.ok(!plan.gaps.some((gap: { severity: string }) => gap.severity === "blocking"), JSON.stringify(plan.gaps));
 });
 
 test("init reads the package manager and real scripts of a Node repository", () => {
@@ -256,6 +265,8 @@ test("init reads the package manager and real scripts of a Node repository", () 
   assert.match(manifest, /lint: \{ run: "pnpm lint" \}/);
   // npm's placeholder test script always fails, so it is not offered as a check.
   assert.doesNotMatch(manifest, /test: \{ run:/);
+  // Nothing can judge code yet, and the starter says so where the fallback is declared.
+  assert.match(manifest, /# None is declared yet: declare this repository's real test command, or code changes are not accepted\.\n\s+no_match: \[diff_check\]/);
   assert.match(manifest, /id: no-console-log/);
 
   const npm = initStarter({ "package.json": JSON.stringify({ scripts: { test: "node --test" } }), "package-lock.json": "{}\n" }).manifest;

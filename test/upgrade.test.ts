@@ -406,6 +406,71 @@ validation:
   assert.equal(upgrade(repo).status, "current");
 });
 
+test("a repository adopted with the 0.10.0 starter upgrades without a manifest edit and no longer accepts code its tests reject", () => {
+  // What 0.10.0's init wrote for a small npm repository, byte for byte except the test command.
+  const manifest = `spec: ai-harness/v0
+
+identity:
+  name: tiny
+  summary: TODO one-line description of what this repo is
+  scope_in: []
+  scope_out: []
+  upstream: []
+  downstream: []
+
+# Starter commands detected from npm (package.json). Confirm each one really runs here.
+capabilities:
+  setup: { run: "npm install" }
+  test: { run: "node check/math.js" }
+  diff_check: { run: "git diff --check \${HARNESS_KIT_BASE:-HEAD}", desc: "whitespace errors in tracked changes since the task base; a new file counts once it is staged or added with git add -N" }
+
+environment: []
+
+contracts: []
+
+invariants: []
+
+validation:
+  defaults:
+    # Changes that map to no module still get a check instead of no-checks-selected.
+    no_match: [diff_check]
+`;
+  const lock = JSON.stringify({
+    schema: "ai-harness/upgrade-state/v1",
+    package: PACKAGE,
+    version: "0.10.0",
+    manifestSpec: "ai-harness/v0",
+    appliedMigrations: ["upgrade-state-v1", "diff-check-task-base-v1"],
+  }, null, 2) + "\n";
+  const repo = fixture({ manifest, lock });
+  mkdirSync(join(repo, "lib"));
+  mkdirSync(join(repo, "check"));
+  writeFileSync(join(repo, "lib/math.js"), "exports.add = (a, b) => a + b;\n");
+  writeFileSync(join(repo, "check/math.js"), 'if (require("../lib/math").add(1, 2) !== 3) { console.error("add(1, 2) must be 3"); process.exit(1); }\n');
+  commit(repo, "code");
+
+  const report = upgrade(repo);
+  assert.equal(report.status, "upgraded", report.errors.join("; "));
+  assert.deepEqual(report.pendingMigrations, [], "no migration: upgrade has nothing to rewrite in a hand-authored manifest");
+  assert.ok(!report.changedFiles.includes(".agents/manifest.yaml"), JSON.stringify(report.changedFiles));
+  assert.equal(readFileSync(join(repo, ".agents/manifest.yaml"), "utf8"), manifest);
+  commit(repo, "upgrade");
+
+  const deliver = () => {
+    const result = spawnSync(TSX, [CLI, "deliver", "--repo", repo, "--json"], { cwd: repo, encoding: "utf8" });
+    return { status: result.status, json: JSON.parse(result.stdout) };
+  };
+  writeFileSync(join(repo, "lib/math.js"), "exports.add = (a, b) => a - b;\n");
+  const broken = deliver();
+  assert.equal(broken.status, 1);
+  assert.equal(broken.json.status, "needs-work");
+  assert.deepEqual(broken.json.runChecks.failed.map((failure: { id: string }) => failure.id), ["test"]);
+  writeFileSync(join(repo, "lib/math.js"), "exports.add = (a, b) => b + a;\n");
+  const fixed = deliver();
+  assert.equal(fixed.json.status, "accepted", JSON.stringify(fixed.json));
+  assert.deepEqual(fixed.json.runChecks.passed, ["diff_check", "test"]);
+});
+
 test("an upgrade that refreshes hooks leaves the refreshed runner a cached copy of the running CLI", () => {
   const lock = JSON.stringify({
     schema: "ai-harness/upgrade-state/v1",

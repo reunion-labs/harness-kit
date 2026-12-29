@@ -9,6 +9,7 @@ import { runEnforcement } from "../enforce";
 import {
   buildHarnessGuidance,
   contextFreshnessActions,
+  contractDriftActions,
   recordReviewCommand,
   STALE_REVIEW_NOTE,
   type HarnessNextAction,
@@ -17,7 +18,7 @@ import {
 } from "../guidance";
 import { lockedHarnessVersion, repoHarnessInvocation } from "../harness-cli";
 import { inspectAgentHookStatus, type AgentHookStatus } from "../hook-status";
-import { loadManifest, validateManifest, type Manifest } from "../manifest";
+import { loadManifest, validateManifest, type Contract, type Manifest } from "../manifest";
 import { inspectManagedFiles } from "../managed-files";
 import { renderTargets } from "../render";
 import { UNEXPECTED_VERIFY_FAILURE } from "../report-text";
@@ -352,6 +353,7 @@ function verifyInternal(repo: string, opts: VerifyOpts): number {
     }
 
     const contracts = manifest.contracts ?? [];
+    const drifted: Contract[] = [];
     const autochecked = contracts.filter((contract) => contract.check || contract.snapshot);
     if (autochecked.length) {
       emit("info", "\n4) Contracts");
@@ -382,6 +384,7 @@ function verifyInternal(repo: string, opts: VerifyOpts): number {
               if (baseline === null) emit("warn", `${contract.id}: snapshot baseline not set — run \`${cli} accept-contract --id ${contract.id}\``);
               else if (baseline !== captured.stdout) {
                 failures++;
+                drifted.push(contract);
                 emit("error", `${contract.id}: contract drifted from baseline${contract.breaking_needs ? ` (breaking -> ${contract.breaking_needs})` : ""}`);
                 emit(
                   "info",
@@ -397,6 +400,8 @@ function verifyInternal(repo: string, opts: VerifyOpts): number {
         if (!withinBudget(`while checking contract ${contract.id}`)) break;
       }
     }
+    // A drifted baseline is cleared by accepting or undoing the change, never by a re-run.
+    guidance.nextActions.unshift(...contractDriftActions(drifted, cli));
   } finally {
     if (changedFilesList) rmSync(changedFilesList.dir, { recursive: true, force: true });
   }

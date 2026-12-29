@@ -1,7 +1,7 @@
 import "./git-sandbox";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -1133,26 +1133,39 @@ test("a cause with quotes and backslashes reaches the Agent as valid JSON", (t) 
   assert.match(JSON.parse(missing.stdout).followup_message, /infrastructure failed \(npx is not on this hook's PATH .*without your shell environment\)/);
 });
 
-test("a host that kills a slow hook still logs npx's stderr, and the runner leaves no temp files", () => {
+test("a host that kills a slow hook still logs npx's stderr, and the runner leaves no temp files", async () => {
   const dir = freshRepo();
   assert.equal(installHooksCmd(dir, { stop: true, agents: ["claude"] }), 0);
   const slow = join(mkdtempSync(join(tmpdir(), "hk-hooks-path-")), "bin");
-  fakeNpx(slow, `printf 'npm warn fetch retrying, slow registry\\n' >&2\nsleep 2\nprintf '{}\\n'`);
+  // npx says something and then hangs until the test lets it go (60 s at most, so nothing outlives a failed run).
+  const release = join(dirname(slow), "release");
+  fakeNpx(
+    slow,
+    `printf 'npm warn fetch retrying, slow registry\\n' >&2\ni=0\nwhile [ ! -e '${release}' ] && [ "$i" -lt 600 ]; do sleep 0.1; i=$((i + 1)); done\n: >'${release}.done'\nprintf '{}\\n'`,
+  );
   const scratch = mkdtempSync(join(tmpdir(), "hk-hooks-tmp-"));
   const env = { ...minimalHostEnv(mkdtempSync(join(tmpdir(), "hk-hooks-home-")), [slow]), TMPDIR: scratch };
   const runner = join(dir, ".agents", "hooks", "harness-agent-hook.sh");
-  const killed = spawnSync(BASH, [runner, "claude", "stop"], {
-    cwd: dir,
-    input: JSON.stringify({ session_id: "slow" }),
-    encoding: "utf8",
-    env,
-    timeout: 500,
-    killSignal: "SIGTERM",
+  const child = spawn(BASH, [runner, "claude", "stop"], { cwd: dir, env, stdio: ["pipe", "ignore", "pipe"] });
+  const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((done) => child.on("close", (code, signal) => done({ code, signal })));
+  child.stdin.end(JSON.stringify({ session_id: "slow" }));
+  let stderr = "";
+  // The host must have npx's words while npx is still running: wait for them,
+  // not for a fixed time a loaded machine may need just to start the runner.
+  const heard = await new Promise<boolean>((done) => {
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+      stderr += chunk;
+      if (/slow registry/.test(stderr)) done(true);
+    });
+    child.on("close", () => done(false));
   });
-  // The host gave up: spawnSync timed out and sent SIGTERM, which the runner traps (exit 143).
-  assert.equal((killed.error as NodeJS.ErrnoException | undefined)?.code, "ETIMEDOUT");
-  assert.ok(killed.status === 143 || killed.signal === "SIGTERM", `status=${killed.status} signal=${killed.signal}`);
-  assert.match(killed.stderr, /npm warn fetch retrying, slow registry/);
+  assert.ok(heard && !existsSync(`${release}.done`), `npx's stderr reached the host only after npx ended: ${JSON.stringify(stderr)}`);
+  // The host gives up: SIGTERM, which the runner traps (exit 143) once its npx call returns.
+  child.kill("SIGTERM");
+  writeFileSync(release, "");
+  const { code, signal } = await exited;
+  assert.ok(code === 143 || signal === "SIGTERM", `status=${code} signal=${signal}`);
+  assert.match(stderr, /npm warn fetch retrying, slow registry/);
   assert.deepEqual(readdirSync(scratch).filter((name) => name.startsWith("harness-kit-hook.")), []);
 });
 

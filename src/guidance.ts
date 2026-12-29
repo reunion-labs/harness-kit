@@ -1,5 +1,5 @@
 import type { AgentHookStatus } from "./hook-status";
-import type { Manifest } from "./manifest";
+import type { Contract, Manifest } from "./manifest";
 import { isStaleReview, type ContextFreshnessIssue } from "./state";
 
 export type VerificationGapClassification = "recommended" | "informational";
@@ -411,6 +411,32 @@ export function contextFreshnessActions(issues: readonly ContextFreshnessIssue[]
   const stale = issues.filter((issue) => isStaleReview(issue) && !issue.inherited);
   if (stale.length) actions.push(reviewAction(stale, cli, "recommended"));
   return actions;
+}
+
+export const ACCEPT_CONTRACT_ACTION_ID = "accept-contract-changes";
+
+/**
+ * Required follow-up for snapshot contracts that no longer match their accepted
+ * baseline. Running verify or deliver again never clears it: either the
+ * interface change is intended and the baseline is recorded again, or it is
+ * not and the interface is restored. So the step names the command.
+ */
+export function contractDriftActions(drifted: ReadonlyArray<Pick<Contract, "id" | "breaking_needs">>, cli: string): HarnessNextAction[] {
+  if (!drifted.length) return [];
+  const named = drifted.map((contract) => `${contract.id}${contract.breaking_needs ? ` (breaking -> ${contract.breaking_needs})` : ""}`).join(", ");
+  return [{
+    id: ACCEPT_CONTRACT_ACTION_ID,
+    priority: "required",
+    owner: "agent",
+    when: "before-finish",
+    title: `Accept or undo the change to ${drifted.length} registered contract(s): ${drifted.map((contract) => contract.id).join(", ")}`,
+    reason:
+      `${named} no longer match(es) the accepted baseline in .agents/contracts/. Re-running does not clear this. ` +
+      "If the interface change is intended, record the new baseline with the command below, treat it as the kind of change " +
+      "breaking_needs names, and commit the updated .snapshot with the change; if it is not intended, restore the interface.",
+    commands: drifted.map((contract) => `${cli} accept-contract --repo . --id ${shellArg(contract.id)}`),
+    completion: "verify reports every contract matches its baseline.",
+  }];
 }
 
 export function buildHarnessGuidance(input: HarnessGuidanceInput): HarnessGuidance {

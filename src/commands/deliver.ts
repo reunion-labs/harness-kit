@@ -10,6 +10,7 @@ import {
   type TaskRecord,
 } from "../delivery";
 import {
+  ACCEPT_CONTRACT_ACTION_ID,
   contextFreshnessActions,
   contextReviewSelector,
   isTargetMissing,
@@ -101,7 +102,13 @@ function shellArg(value: string): string {
   return /^[A-Za-z0-9_./@:+=,-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
-function nextActions(status: DeliverStatus, report: RunChecksReport | null, cli: string, context: ContextFreshnessIssue[]): string[] {
+function nextActions(
+  status: DeliverStatus,
+  report: RunChecksReport | null,
+  cli: string,
+  context: ContextFreshnessIssue[],
+  contractDrift: HarnessNextAction[],
+): string[] {
   if (status === "accepted" || status === "no-change") return [];
   const next: string[] = [];
   const stale = context.filter((issue) => issue.severity === "blocking" && !issue.inherited);
@@ -127,6 +134,9 @@ function nextActions(status: DeliverStatus, report: RunChecksReport | null, cli:
       next.push(`resolve skipped check ${skipped.id}: ${skipped.reason}`);
     }
   }
+  // A contract that left its baseline fails every re-run until it is accepted or undone.
+  for (const action of contractDrift)
+    for (const command of action.commands) next.push(`if this contract change is intended, accept it: ${command} (otherwise restore the interface)`);
   next.push(`re-run: ${cli} deliver --repo .`);
   return next;
 }
@@ -204,7 +214,9 @@ function reportHuman(report: DeliverReport, cli: string): void {
     info(`  using worktree diff vs HEAD (no task base); for committed task range run: ${cli} task-start`);
   }
   if (report.runChecks) {
-    info(`  run-checks: ${report.runChecks.status} (${report.runChecks.passed.length} passed, ${report.runChecks.failed.length} failed)`);
+    // Name what passed: an ACCEPTED is only worth what the checks behind it looked at.
+    const passed = report.runChecks.passed.length ? `; passed: ${report.runChecks.passed.join(", ")}` : "";
+    info(`  run-checks: ${report.runChecks.status} (${report.runChecks.passed.length} passed, ${report.runChecks.failed.length} failed)${passed}`);
     for (const failure of report.runChecks.failed.slice(0, 5)) {
       err(`${failure.id}: FAILED (exit ${failure.code}) — ${failure.cmd}`);
       for (const line of failure.logTail.split("\n")) if (line) info(`       ${line}`);
@@ -213,6 +225,9 @@ function reportHuman(report: DeliverReport, cli: string): void {
       err(`[${gap.kind}] ${gap.where ? `${gap.where} — ` : ""}${gap.why}`);
       info(`       -> ${gap.suggestion}`);
     }
+    // Accepted without any test behind it: the one advisory an ACCEPTED must not hide.
+    for (const gap of report.runChecks.gaps.filter((g) => g.severity === "advisory" && g.kind === "no-behavior-check"))
+      warn(`[${gap.kind}] ${gap.where} — ${gap.why}`);
   }
   if (report.verifyPassed) ok("verify: passed");
   else err("verify: failed");
@@ -424,7 +439,9 @@ export function deliverCmd(repo: string, opts: DeliverOpts = {}): number {
   else if (runOk && verifyPassed && stable) status = "accepted";
   else status = "needs-work";
 
+  const contractDrift = (verifyReport?.nextActions ?? []).filter((action) => action.id === ACCEPT_CONTRACT_ACTION_ID);
   const actions = [
+    ...contractDrift,
     ...contextFreshnessActions((verifyReport?.context ?? []).filter((issue) => !issue.inherited), cli),
     ...inheritedContextActions(inheritedContext, scope.base, cli),
   ];
@@ -458,7 +475,7 @@ export function deliverCmd(repo: string, opts: DeliverOpts = {}): number {
     inheritedContext,
     staleContext,
     errors,
-    next: nextActions(status, runReport, cli, verifyReport?.context ?? []),
+    next: nextActions(status, runReport, cli, verifyReport?.context ?? [], contractDrift),
     nextActions: actions,
     ...(scope.task ? { task: scope.task } : {}),
     ...(scope.kind === "task" ? { taskWarnings: taskRecordWarnings(repo, scope, cli) } : {}),
